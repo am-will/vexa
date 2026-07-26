@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+"""Generate Vexa-style notes from Google Meet extension recordings.
+
+This watcher pairs extension-saved WebM recordings with extension-saved Google
+Meet caption transcripts, sends the WebM to the local Vexa Whisper service, then
+uses the existing Vexa caption-normalization and Codex summary helpers.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import importlib.machinery
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+sys.path.insert(0, str(HOME / ".local" / "lib"))
+import vexa_speaker_normalization as speaker_norm
+
+VEXA_ROOT = HOME / "Applications" / "vexa"
+VEXA_NOTES_WATCH = HOME / ".local" / "bin" / "vexa-notes-watch"
+TRANSCRIPTION_ENV = VEXA_ROOT / "services" / "transcription-service" / ".env"
+
+BASE_DIR = HOME / ".hermes" / "vexa-extension-notes-watch"
+STATE_PATH = BASE_DIR / "state.json"
+LOCK_PATH = BASE_DIR / "watch.lock"
+LOG_PATH = BASE_DIR / "watch.log"
+ARTIFACT_DIR = HOME / "Applications" / "MeetingsInbox"
+CHROME_DOWNLOAD_INBOX = HOME / "Downloads" / "vexa-meet-recordings"
+MEETINGS_DIR = HOME / "Applications" / "Meetings"
+DOCUMENTS_MEETINGS_DIR = HOME / "Documents" / "Meetings"
+OUTPUT_DIR = MEETINGS_DIR
+NOTES_DIR = MEETINGS_DIR
+
+RECORDING_RE = re.compile(r"^google-meet-recording-(?P<suffix>.+)-(?P<started_at>\d{12,})\.webm$")
+CAPTION_LINE_RE = re.compile(r"^\[(?P<start>[^\]]+)]\s+\[(?P<end>[^\]]+)]\s+(?P<speaker>.*?)\s*:\s*(?P<text>.*)$")
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def load_vexa_notes_module():
+    return importlib.machinery.SourceFileLoader("vexa_notes_watch_shared", str(VEXA_NOTES_WATCH)).load_module()
+
+
+shared = load_vexa_notes_module()
+
+
+def ensure_dirs() -> None:
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
+    MEETINGS_DIR.mkdir(parents=True, exist_ok=True)
+    ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def load_json(path: Path, default: Any) -> Any:
+    try:
+        if path.exists():
+            return json.loads(path.read_text())
+    except Exception:
+        pass
+    return default
+
+
+def save_json(path: Path, obj: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n")
+    tmp.replace(path)
+
+
+def append_log(obj: Any) -> None:
+    ensure_dirs()
+    with LOG_PATH.open("a") as f:
+        f.write(now_iso() + " " + json.dumps(obj, sort_keys=True) + "\n")
+
+
+def load_env_file(path: Path) -> dict[str, str]:
+    env: dict[str, str] = {}
+    try:
+        for line in path.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            env[key.strip()] = value.strip().strip('"').strip("'")
+    except FileNotFoundError:
+        pass
+    return env
+
+
+def transcription_config() -> tuple[str, str | None]:
+    file_env = load_env_file(TRANSCRIPTION_ENV)
+    url = (
+        os.environ.get("TRANSCRIPTION_SERVICE_URL")
+        or file_env.get("TRANSCRIPTION_SERVICE_URL")
+        or "http://localhost:8083/v1/audio/transcriptions"
+    )
+    if not url.endswith("/v1/audio/transcriptions"):
+        url = url.rstrip("/") + "/v1/audio/transcriptions"
+    token = os.environ.get("TRANSCRIPTION_SERVICE_TOKEN") or os.environ.get("API_TOKEN") or file_env.get("API_TOKEN")
+    return url, token
+
+
+def iso_to_ms(value: str) -> int | None:
+    try:
+        return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
+    except Exception:
+        return None
+
+
+def started_at_iso(started_at_ms: int) -> str:
+    return datetime.fromtimestamp(started_at_ms / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def artifact_key(suffix: str, started_at: int) -> str:
+    return f"{suffix}-{started_at}"
+
+
+def meeting_dir_for_item(item: dict[str, Any]) -> Path:
+    key = item.get("key") or artifact_key(str(item["suffix"]), int(item["started_at"]))
+    return MEETINGS_DIR / shared.sanitize_part(str(key), "google-meet")
+
+
+def move_into_meeting_dir(src: Path | None, dest: Path) -> Path | None:
+    if src is None:
+        return None
+    if not src.exists():
+        return dest if dest.exists() else None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if src.resolve() == dest.resolve():
+        return dest
+    if dest.exists():
+        src.unlink(missing_ok=True)
+    else:
+        shutil.move(str(src), str(dest))
+    return dest
+
+
+def canonicalize_item_files(item: dict[str, Any]) -> dict[str, Any]:
+    item = dict(item)
+    meeting_dir = meeting_dir_for_item(item)
+    recording_path = move_into_meeting_dir(Path(item["recording_path"]), meeting_dir / "recording.webm")
+    caption_path = move_into_meeting_dir(item.get("caption_path"), meeting_dir / "captions.txt")
+    item["meeting_dir"] = meeting_dir
+    item["recording_path"] = recording_path or meeting_dir / "recording.webm"
+    item["caption_path"] = caption_path
+    return item
+
+
+def existing_path(value: str | None) -> Path | None:
+    if not value:
+        return None
+    path = Path(value)
+    return path if path.exists() else None
+
+
+def copy_if_needed(src: Path | None, dest: Path) -> bool:
+    if not src:
+        return False
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if src.resolve() == dest.resolve():
+            return True
+    except Exception:
+        pass
+    if not dest.exists():
+        shutil.copy2(src, dest)
+    return dest.exists()
+
+
+def write_source_manifest(item: dict[str, Any], migrated_from: dict[str, Any] | None = None) -> None:
+    path = item["meeting_dir"] / "source.json"
+    path.write_text(json.dumps({
+        "source": "chrome_extension",
+        "meet_code": item["suffix"],
+        "meet_url": f"https://meet.google.com/{item['suffix']}",
+        "recording_started_at_ms": item["started_at"],
+        "recording_started_at": started_at_iso(item["started_at"]),
+        "recording_path": str(item["recording_path"]),
+        "caption_path": str(item["caption_path"]) if item.get("caption_path") else None,
+        "migrated_from": migrated_from or {},
+        "generated_at": now_iso(),
+        "raw_transcript_path": str((item["meeting_dir"] / "normalized.transcript.md")),
+        "summary_path": str((item["meeting_dir"] / "summary.md")),
+    }, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+
+
+def migrate_completed_outputs(item: dict[str, Any], rec: dict[str, Any], raw_path: Path, summary_path: Path) -> bool:
+    copied_summary = copy_if_needed(existing_path(rec.get("note_path")), summary_path)
+    copy_if_needed(existing_path(rec.get("raw_path")), raw_path)
+    copy_if_needed(existing_path(rec.get("speaker_normalization_path")), item["meeting_dir"] / "speaker-normalization.json")
+    write_source_manifest(item, {
+        "raw_path": rec.get("raw_path"),
+        "note_path": rec.get("note_path"),
+        "speaker_normalization_path": rec.get("speaker_normalization_path"),
+    })
+    if copied_summary:
+        rec["meeting_dir"] = str(item["meeting_dir"])
+        rec["recording_path"] = str(item["recording_path"])
+        rec["caption_path"] = str(item["caption_path"]) if item.get("caption_path") else None
+        rec["raw_path"] = str(raw_path)
+        rec["note_path"] = str(summary_path)
+        audit_path = item["meeting_dir"] / "speaker-normalization.json"
+        if audit_path.exists():
+            rec["speaker_normalization_path"] = str(audit_path)
+    return copied_summary
+
+
+def find_recordings() -> list[dict[str, Any]]:
+    out_by_key: dict[str, dict[str, Any]] = {}
+    for webm in sorted(ARTIFACT_DIR.glob("google-meet-recording-*.webm")):
+        match = RECORDING_RE.match(webm.name)
+        if not match:
+            continue
+        suffix = match.group("suffix")
+        started_at = int(match.group("started_at"))
+        transcript = ARTIFACT_DIR / f"google-meet-transcript-{suffix}-{started_at}.txt"
+        key = artifact_key(suffix, started_at)
+        out_by_key[key] = {
+            "key": artifact_key(suffix, started_at),
+            "suffix": suffix,
+            "started_at": started_at,
+            "recording_path": webm,
+            "caption_path": transcript if transcript.exists() else None,
+        }
+
+    for folder in sorted(MEETINGS_DIR.iterdir() if MEETINGS_DIR.exists() else []):
+        if not folder.is_dir():
+            continue
+        recording = folder / "recording.webm"
+        if not recording.exists():
+            continue
+        parts = folder.name.rsplit("-", 1)
+        if len(parts) != 2 or not parts[1].isdigit():
+            continue
+        suffix, started_at_s = parts
+        started_at = int(started_at_s)
+        key = artifact_key(suffix, started_at)
+        out_by_key.setdefault(key, {
+            "key": key,
+            "suffix": suffix,
+            "started_at": started_at,
+            "recording_path": recording,
+            "caption_path": folder / "captions.txt" if (folder / "captions.txt").exists() else None,
+        })
+    return sorted(out_by_key.values(), key=lambda item: item["started_at"])
+
+
+def parse_extension_captions(path: Path | None, started_at_ms: int) -> list[dict[str, Any]]:
+    if not path or not path.exists():
+        return []
+    captions = []
+    for line in path.read_text(errors="replace").splitlines():
+        match = CAPTION_LINE_RE.match(line.strip())
+        if not match:
+            continue
+        start_ms = iso_to_ms(match.group("start"))
+        end_ms = iso_to_ms(match.group("end"))
+        text = match.group("text").strip()
+        speaker = shared.normalize_speaker_name(match.group("speaker").strip())
+        if start_ms is None or not text or not speaker:
+            continue
+        captions.append({
+            "participant_name": speaker,
+            "caption_text": text,
+            "relative_timestamp_ms": max(0, start_ms - started_at_ms),
+            "timestamp_ms": start_ms,
+            "end_timestamp_ms": end_ms,
+            "source": "chrome_extension_caption_txt",
+        })
+    return captions
+
+
+def extension_whisper_text_with_caption_speakers(
+    segments: list[dict[str, Any]],
+    captions: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    return speaker_norm.normalize_whisper_text_with_caption_speakers(
+        segments,
+        captions,
+        source="chrome_extension",
+        recording_started_at_ms=segments[0].get("recording_started_at_ms", 0) if segments else 0,
+        allow_caption_text_backfill=False,
+    )
+
+
+def transcribe_recording(recording_path: Path) -> dict[str, Any]:
+    url, token = transcription_config()
+    upload_path = recording_path
+    tmp_wav: Path | None = None
+    ffmpeg = shutil.which("ffmpeg")
+    if recording_path.suffix.lower() == ".webm" and ffmpeg:
+        tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        tmp.close()
+        tmp_wav = Path(tmp.name)
+        convert = subprocess.run(
+            [ffmpeg, "-y", "-i", str(recording_path), "-ar", "16000", "-ac", "1", "-f", "wav", str(tmp_wav)],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=300,
+        )
+        if convert.returncode != 0:
+            try:
+                tmp_wav.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return {"ok": False, "returncode": convert.returncode, "error": "ffmpeg conversion failed", "stderr": convert.stderr[-2000:]}
+        upload_path = tmp_wav
+    cmd = [
+        "curl",
+        "-sS",
+        "--fail-with-body",
+        "--max-time",
+        "1800",
+        "-X",
+        "POST",
+        url,
+        "-F",
+        f"file=@{upload_path}",
+        "-F",
+        "model=whisper-1",
+        "-F",
+        "response_format=verbose_json",
+        "-F",
+        "timestamp_granularities=segment",
+    ]
+    if token:
+        cmd[8:8] = ["-H", f"X-API-Key: {token}"]
+    attempts = int(os.environ.get("VEXA_EXTENSION_TRANSCRIBE_ATTEMPTS", "6"))
+    p = None
+    try:
+        for attempt in range(1, attempts + 1):
+            p = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1900)
+            if p.returncode == 0:
+                break
+            combined = f"{p.stderr}\n{p.stdout}"
+            if p.returncode != 22 or "503" not in combined or attempt == attempts:
+                return {"ok": False, "returncode": p.returncode, "attempt": attempt, "stderr": p.stderr[-2000:], "stdout": p.stdout[-2000:]}
+            time.sleep(min(60, 5 * attempt))
+        if p is None or p.returncode != 0:
+            return {"ok": False, "returncode": p.returncode if p else None, "stderr": (p.stderr if p else "")[-2000:], "stdout": (p.stdout if p else "")[-2000:]}
+    finally:
+        if tmp_wav:
+            try:
+                tmp_wav.unlink(missing_ok=True)
+            except Exception:
+                pass
+    try:
+        data = json.loads(p.stdout or "{}")
+    except Exception as e:
+        return {"ok": False, "returncode": p.returncode, "error": f"{type(e).__name__}: {e}", "stdout": p.stdout[-2000:]}
+
+    segments = data.get("segments") if isinstance(data.get("segments"), list) else []
+    normalized_segments = []
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        item = dict(seg)
+        item.setdefault("speaker", "Recording")
+        normalized_segments.append(item)
+    return {
+        "ok": True,
+        "status": "completed",
+        "segments": len(normalized_segments),
+        "text": data.get("text") or "",
+        "transcript_json": data,
+        "normalized_segments": normalized_segments,
+    }
+
+
+def output_paths(item: dict[str, Any]) -> tuple[Path, Path]:
+    folder = meeting_dir_for_item(item)
+    return folder / "normalized.transcript.md", folder / "summary.md"
+
+
+def build_raw_doc(item: dict[str, Any], text: str, transcript: dict[str, Any], caption_dedupe: dict[str, Any] | None) -> str:
+    caption_path = item.get("caption_path")
+    return f"""# Transcript: Extension Recording {item['suffix']}
+
+- Source: Chrome extension recording fallback
+- Meet code: {item['suffix']}
+- Recording started: {started_at_iso(item['started_at'])}
+- Recording path: {item['recording_path']}
+- Caption path: {caption_path or ''}
+- Transcript status: {transcript.get('status')}
+- Whisper segments: {transcript.get('segments')}
+- Generated at: {now_iso()}
+
+## Caption Dedupe
+
+- Raw caption events: {(caption_dedupe or {}).get('raw_caption_events', 0)}
+- Deduped caption events: {(caption_dedupe or {}).get('deduped_caption_events', 0)}
+- Dropped/collapsed caption events: {(caption_dedupe or {}).get('dropped_or_collapsed_events', 0)}
+
+## ASR Transcript
+
+{text}
+"""
+
+
+def process_recording(item: dict[str, Any], state: dict[str, Any], force: bool = False) -> dict[str, Any]:
+    item = canonicalize_item_files(item)
+    key = item["key"]
+    rec = state.setdefault("recordings", {}).setdefault(key, {})
+    raw_path, summary_path = output_paths(item)
+
+    if rec.get("status") == "notes_done" and not force:
+        if summary_path.exists() or migrate_completed_outputs(item, rec, raw_path, summary_path):
+            return {"key": key, "status": "already_done", "note_path": str(summary_path)}
+
+    if item["recording_path"].stat().st_size <= 0:
+        rec.update({"status": "pending_recording", "last_checked_at": now_iso()})
+        return {"key": key, "status": "pending_recording"}
+
+    rec.update({
+        "suffix": item["suffix"],
+        "started_at": item["started_at"],
+        "meeting_dir": str(item["meeting_dir"]),
+        "recording_path": str(item["recording_path"]),
+        "caption_path": str(item["caption_path"]) if item.get("caption_path") else None,
+        "raw_path": str(raw_path),
+        "note_path": str(summary_path),
+        "last_checked_at": now_iso(),
+    })
+
+    transcript = transcribe_recording(item["recording_path"])
+    rec["transcription"] = {k: v for k, v in transcript.items() if k not in {"transcript_json", "normalized_segments", "text", "stdout"}}
+    if not transcript.get("ok"):
+        rec["status"] = "transcription_failed"
+        return {"key": key, "status": rec["status"], "error": rec["transcription"]}
+
+    captions = parse_extension_captions(item.get("caption_path"), item["started_at"])
+    segments = transcript.get("normalized_segments") or []
+    text = shared.transcript_text_from_segments(segments)
+    if not text:
+        rec["status"] = "empty_transcript"
+        return {"key": key, "status": rec["status"], "segments": transcript.get("segments"), "captions": len(captions)}
+
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    write_source_manifest(item)
+    if isinstance(transcript.get("transcript_json"), dict):
+        (item["meeting_dir"] / "whisper-transcript.json").write_text(
+            json.dumps(transcript["transcript_json"], indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        )
+    deduped_captions, caption_dedupe = speaker_norm.dedupe_caption_events(captions)
+    deduped_captions_text = speaker_norm.caption_turns_markdown(deduped_captions)
+    captions_json_path = item["meeting_dir"] / "captions.deduped.json"
+    captions_md_path = item["meeting_dir"] / "captions.deduped.md"
+    caption_audit_path = item["meeting_dir"] / "caption-dedupe.json"
+    captions_json_path.write_text(json.dumps(deduped_captions, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+    captions_md_path.write_text((deduped_captions_text or "(No caption turns available.)") + "\n")
+    caption_audit_path.write_text(json.dumps(caption_dedupe, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+    raw_path.write_text(build_raw_doc(item, text, transcript, caption_dedupe))
+
+    event = {
+        "title": f"Extension Recording {item['suffix']}",
+        "meet_code": item["suffix"],
+        "meet_url": f"https://meet.google.com/{item['suffix']}",
+        "start": started_at_iso(item["started_at"]),
+        "end": "",
+    }
+    rec.update({
+        "status": "generating_notes",
+        "segments": transcript.get("segments"),
+        "caption_events": len(captions),
+        "caption_dedupe_path": str(caption_audit_path),
+        "deduped_captions_path": str(captions_md_path),
+        "raw_written_at": now_iso(),
+    })
+    save_json(STATE_PATH, state)
+
+    try:
+        codex_result = shared.run_codex_summary(event, raw_path, summary_path, text, deduped_captions_text)
+    except Exception as e:
+        codex_result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    rec["codex_result"] = codex_result
+    if codex_result.get("ok"):
+        rec["status"] = "notes_done"
+        rec["notes_done_at"] = now_iso()
+        return {"key": key, "status": "notes_done", "raw_path": str(raw_path), "note_path": str(summary_path)}
+
+    rec["status"] = "notes_failed"
+    rec["failed_at"] = now_iso()
+    return {"key": key, "status": "notes_failed", "error": codex_result}
+
+
+def acquire_lock(blocking: bool = False):
+    ensure_dirs()
+    f = LOCK_PATH.open("w")
+    flags = fcntl.LOCK_EX
+    if not blocking:
+        flags |= fcntl.LOCK_NB
+    try:
+        fcntl.flock(f, flags)
+        f.write(str(os.getpid()))
+        f.flush()
+        return f
+    except BlockingIOError:
+        f.close()
+        return None
+
+
+def cmd_once(args: argparse.Namespace) -> int:
+    lock = acquire_lock(blocking=False)
+    if lock is None:
+        print(json.dumps({"ok": False, "status": "locked"}, indent=2))
+        return 0
+    state = load_json(STATE_PATH, {"recordings": {}, "runs": []})
+    recordings = find_recordings()
+    if args.key:
+        recordings = [r for r in recordings if r["key"] == args.key or r["suffix"] == args.key]
+    results = []
+    if args.dry_run:
+        for item in recordings:
+            rec = state.get("recordings", {}).get(item["key"], {})
+            results.append({
+                "key": item["key"],
+                "status": rec.get("status", "not_seen"),
+                "recording_path": str(item["recording_path"]),
+                "caption_path": str(item["caption_path"]) if item.get("caption_path") else None,
+                "meeting_dir": str(meeting_dir_for_item(item)),
+                "would_transcribe": rec.get("status") != "notes_done" or args.force,
+            })
+        print(json.dumps({
+            "ok": True,
+            "artifact_dir": str(ARTIFACT_DIR),
+            "chrome_download_inbox": str(CHROME_DOWNLOAD_INBOX),
+            "meetings_dir": str(MEETINGS_DIR),
+            "documents_meetings_dir": str(DOCUMENTS_MEETINGS_DIR),
+            "recordings": results,
+        }, indent=2))
+        return 0
+
+    for item in recordings:
+        result = process_recording(item, state, force=args.force)
+        results.append(result)
+        append_log(result)
+        save_json(STATE_PATH, state)
+    state.setdefault("runs", []).append({"at": now_iso(), "results": results})
+    state["runs"] = state["runs"][-100:]
+    save_json(STATE_PATH, state)
+    print(json.dumps({"ok": True, "results": results}, indent=2))
+    return 0
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    state = load_json(STATE_PATH, {"recordings": {}, "runs": []})
+    print(json.dumps({
+        "ok": True,
+        "artifact_dir": str(ARTIFACT_DIR),
+        "chrome_download_inbox": str(CHROME_DOWNLOAD_INBOX),
+        "meetings_dir": str(MEETINGS_DIR),
+        "documents_meetings_dir": str(DOCUMENTS_MEETINGS_DIR),
+        "state_path": str(STATE_PATH),
+        "raw_transcript_dir": str(OUTPUT_DIR),
+        "notes_dir": str(NOTES_DIR),
+        "known_recordings": len(state.get("recordings", {})),
+        "recent_runs": state.get("runs", [])[-5:],
+    }, indent=2))
+    return 0
+
+
+def cmd_reset(args: argparse.Namespace) -> int:
+    state = load_json(STATE_PATH, {"recordings": {}, "runs": []})
+    if args.all:
+        state = {"recordings": {}, "runs": []}
+    elif args.key:
+        state.setdefault("recordings", {}).pop(args.key, None)
+    save_json(STATE_PATH, state)
+    print(json.dumps({"ok": True, "state_path": str(STATE_PATH)}, indent=2))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Generate notes from Chrome extension Google Meet recordings.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_once = sub.add_parser("once", help="Process extension recordings")
+    p_once.add_argument("--dry-run", action="store_true")
+    p_once.add_argument("--force", action="store_true")
+    p_once.add_argument("--key", help="Recording key or meet suffix to process")
+    p_once.set_defaults(func=cmd_once)
+    p_status = sub.add_parser("status", help="Show watcher status")
+    p_status.set_defaults(func=cmd_status)
+    p_reset = sub.add_parser("reset", help="Reset watcher state")
+    p_reset.add_argument("key", nargs="?")
+    p_reset.add_argument("--all", action="store_true")
+    p_reset.set_defaults(func=cmd_reset)
+    args = parser.parse_args(argv)
+    ensure_dirs()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

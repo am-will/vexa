@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.vexa-extension-notes-watch</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/am.will/.local/bin/vexa-extension-notes-watch</string>
+    <string>once</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/am.will</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/Users/am.will/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
+  <key>StartInterval</key>
+  <integer>60</integer>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/am.will/.hermes/vexa-extension-notes-watch/launchd.out.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/Users/am.will/.hermes/vexa-extension-notes-watch/launchd.err.log</string>
+</dict>
+</plist>

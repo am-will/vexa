@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Manual speaker correction helper for local Vexa transcripts.
+
+Usage:
+  vexa-transcript-correct export <meet-code>
+  vexa-transcript-correct apply <meet-code> [--generate-note]
+
+Workflow:
+  1. export creates /Users/am.will/Applications/Meetings/<meet>/corrections/speaker-corrections.csv
+  2. edit only the corrected_speaker column for rows that are wrong
+  3. apply writes a corrected transcript markdown file
+  4. apply --generate-note also runs codex exec headlessly to write a corrected recap
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+MEETINGS_DIR = HOME / "Applications" / "Meetings"
+DOCUMENTS_MEETINGS_DIR = HOME / "Documents" / "Meetings"
+
+
+def sh(cmd: list[str], *, input_text: str | None = None, timeout: int = 120) -> str:
+    p = subprocess.run(cmd, input=input_text, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    if p.returncode != 0:
+        raise SystemExit(f"command failed: {' '.join(cmd)}\n{p.stderr.strip()}")
+    return p.stdout
+
+
+def sql_scalar(sql: str) -> str:
+    return sh(["docker", "exec", "vexa-postgres-1", "psql", "-U", "postgres", "-d", "vexa", "-t", "-A", "-c", sql]).strip()
+
+
+def get_meeting_id(meet_code: str) -> str:
+    safe_code = meet_code.replace("'", "''")
+    mid = sql_scalar(f"select id from meetings where platform_specific_id='{safe_code}' order by id desc limit 1;")
+    if not mid:
+        raise SystemExit(f"No meeting found in Postgres for {meet_code}")
+    return mid
+
+
+def find_prefix(meet_code: str) -> str:
+    meeting_dir = meeting_dir_for_code(meet_code)
+    candidates = [
+        meeting_dir / "normalized.transcript.md",
+        meeting_dir / "summary.md",
+        meeting_dir / "corrected.transcript.md",
+        meeting_dir / "corrected.summary.md",
+    ]
+    candidates = [path for path in candidates if path.exists()]
+    if candidates:
+        name = meeting_dir.name
+        name = name.replace(".corrected.transcript.md", "").replace(".transcript.md", "").replace(".md", "")
+        return name
+    today = datetime.now().strftime("%Y-%m-%d")
+    return f"{today} {meet_code}"
+
+
+def meeting_dir_for_code(meet_code: str) -> Path:
+    return MEETINGS_DIR / meet_code
+
+
+def corrections_path(meet_code: str) -> Path:
+    return meeting_dir_for_code(meet_code) / "corrections" / "speaker-corrections.csv"
+
+
+def export_csv(meet_code: str) -> Path:
+    mid = get_meeting_id(meet_code)
+    out = corrections_path(meet_code)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    sql = f"""
+copy (
+  select id, start_time, end_time, speaker as current_speaker, ''::text as corrected_speaker, replace(text, E'\\n', ' ') as text
+  from transcriptions
+  where meeting_id={mid}
+  order by start_time, id
+) to stdout with csv header;
+"""
+    raw = sh(["docker", "exec", "vexa-postgres-1", "psql", "-U", "postgres", "-d", "vexa", "-c", sql])
+    out.write_text(raw)
+    return out
+
+
+def fmt_time(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def load_rows(meet_code: str) -> list[dict[str, str]]:
+    path = corrections_path(meet_code)
+    if not path.exists():
+        raise SystemExit(f"Missing corrections CSV: {path}\nRun: vexa-transcript-correct export {meet_code}")
+    with path.open(newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def corrected_speaker(row: dict[str, str]) -> str:
+    return (row.get("corrected_speaker") or row.get("current_speaker") or "Unknown speaker").strip() or "Unknown speaker"
+
+
+def write_corrected_transcript(meet_code: str) -> Path:
+    rows = load_rows(meet_code)
+    prefix = find_prefix(meet_code)
+    out = meeting_dir_for_code(meet_code) / "corrected.transcript.md"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f"# Corrected Transcript: {prefix}", "", f"Meet code: `{meet_code}`", "", "Speaker labels use corrected_speaker overrides when present; unchanged rows keep current_speaker.", "", "## Transcript", ""]
+    for row in rows:
+        try:
+            t = fmt_time(float(row.get("start_time") or 0))
+        except ValueError:
+            t = "00:00"
+        sp = corrected_speaker(row)
+        text = (row.get("text") or "").strip()
+        lines.append(f"[{t}] {sp}: {text}")
+    out.write_text("\n".join(lines).rstrip() + "\n")
+    return out
+
+
+def build_note_prompt(meet_code: str, transcript_path: Path, transcript_text: str) -> str:
+    return f"""
+You are creating corrected meeting notes from a transcript whose speaker labels have been manually corrected.
+
+Meet code: {meet_code}
+Transcript path: {transcript_path}
+
+Produce Markdown with exactly these sections:
+# Corrected Meeting Recap
+## Executive Summary
+## Detailed Notes
+## Decisions
+## Action Items
+Use a table with columns: Owner | Action Item | Due Date | Priority | Evidence.
+## Open Questions
+## Risks / Blockers
+## Follow-up Draft
+## Transcript
+
+Rules:
+- Use the corrected speaker labels from the transcript.
+- Use only evidence from the transcript.
+- If owner or due date is unclear, write Unassigned or unknown.
+- Include short evidence quotes for action items.
+- Preserve the full transcript at the end.
+
+Transcript:
+{transcript_text}
+""".strip()
+
+
+def generate_note(meet_code: str, transcript_path: Path) -> Path:
+    codex = shutil.which("codex")
+    if not codex:
+        raise SystemExit("codex not found on PATH")
+    out = meeting_dir_for_code(meet_code) / "corrected.summary.md"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    prompt = build_note_prompt(meet_code, transcript_path, transcript_path.read_text())
+    cmd = [
+        codex, "exec",
+        "--skip-git-repo-check",
+        "--sandbox", "read-only",
+        "--cd", str(MEETINGS_DIR),
+        "--output-last-message", str(out),
+        "--color", "never",
+        "--ephemeral",
+        "-",
+    ]
+    p = subprocess.run(cmd, input=prompt, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+    if p.returncode != 0:
+        raise SystemExit(f"codex exec failed ({p.returncode})\n{p.stderr[-4000:]}")
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    ex = sub.add_parser("export")
+    ex.add_argument("meet_code")
+    ap_apply = sub.add_parser("apply")
+    ap_apply.add_argument("meet_code")
+    ap_apply.add_argument("--generate-note", action="store_true")
+    args = ap.parse_args()
+
+    if args.cmd == "export":
+        path = export_csv(args.meet_code)
+        print(f"Wrote corrections CSV: {path}")
+        print("Edit corrected_speaker for any wrong rows, then run:")
+        print(f"  vexa-transcript-correct apply {args.meet_code} --generate-note")
+        return 0
+
+    if args.cmd == "apply":
+        transcript = write_corrected_transcript(args.meet_code)
+        print(f"Wrote corrected transcript: {transcript}")
+        if args.generate_note:
+            note = generate_note(args.meet_code, transcript)
+            print(f"Wrote corrected note: {note}")
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,613 @@
+#!/usr/bin/env python3
+"""External Vexa calendar auto-join watcher (Option A).
+
+Polls Google Calendar on each run, extracts Google Meet URLs, and joins events
+inside a configurable time window by calling `vexa-meet start --authenticated`.
+
+Secrets are read from local token/client-secret files and never printed.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+HERMES = Path(os.environ.get("HERMES_HOME", str(HOME / ".hermes")))
+BASE_DIR = HERMES / "vexa-calendar-watch"
+CONFIG_PATH = Path(os.environ.get("VEXA_CALENDAR_WATCH_CONFIG", str(BASE_DIR / "config.json")))
+STATE_PATH = Path(os.environ.get("VEXA_CALENDAR_WATCH_STATE", str(BASE_DIR / "state.json")))
+LOCK_PATH = Path(os.environ.get("VEXA_CALENDAR_WATCH_LOCK", str(BASE_DIR / "watch.lock")))
+TOKEN_PATH = Path(os.environ.get("VEXA_CALENDAR_TOKEN", str(HERMES / "vexa_calendar_token.json")))
+CLIENT_SECRET_PATH = Path(os.environ.get("GOOGLE_CLIENT_SECRET_JSON", str(HERMES / "google_client_secret.json")))
+VEXA_MEET = os.environ.get("VEXA_MEET", str(HOME / ".local" / "bin" / "vexa-meet"))
+CALENDAR_EVENTS_URL = "https://www.googleapis.com/calendar/v3/calendars/{calendar_id}/events"
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+MEET_RE = re.compile(r"https://meet\.google\.com/[a-z]{3}-[a-z]{4}-[a-z]{3}")
+EMAIL_RE = re.compile(r"\b[A-Z0-9._%+-]+@([A-Z0-9.-]+\.[A-Z]{2,})\b", re.IGNORECASE)
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "enabled": True,
+    "calendar_ids": ["primary"],
+    "lookahead_hours": 48,
+    "join_lead_minutes": 2,
+    "late_grace_minutes": 5,
+    "bot_name": "Will's Meeting Bot",
+    "authenticated": True,
+    "recording_enabled": True,
+    "transcribe_enabled": True,
+    "max_runtime_minutes": 120,
+    "wait_for_admission_minutes": 15,
+    "wait_for_humans_minutes": 15,
+    "leave_after_alone_minutes": 2,
+    "silence_timeout_minutes": 60,
+    "blocked_email_domains": ["modemobile.com"],
+    "log_path": str(BASE_DIR / "watch.log"),
+    "state_path": str(STATE_PATH),
+    "token_path": str(TOKEN_PATH),
+    "vexa_meet": VEXA_MEET,
+}
+
+
+def utcnow() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def parse_google_time(value: str) -> dt.datetime:
+    # Google returns RFC3339. Python accepts +00:00 but not Z until normalized.
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    out = dt.datetime.fromisoformat(value)
+    if out.tzinfo is None:
+        out = out.replace(tzinfo=dt.timezone.utc)
+    return out.astimezone(dt.timezone.utc)
+
+
+def iso(z: dt.datetime) -> str:
+    return z.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def ensure_files() -> None:
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
+    if not CONFIG_PATH.exists():
+        write_json_atomic(CONFIG_PATH, DEFAULT_CONFIG)
+
+
+def read_json(path: Path, default: Any = None) -> Any:
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text())
+    except json.JSONDecodeError as e:
+        die(f"invalid JSON at {path}: {e}")
+
+
+def write_json_atomic(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", delete=False, dir=str(path.parent)) as tmp:
+        json.dump(data, tmp, indent=2, ensure_ascii=False, sort_keys=True)
+        tmp.write("\n")
+        tmp_path = Path(tmp.name)
+    tmp_path.replace(path)
+
+
+def load_config() -> dict[str, Any]:
+    ensure_files()
+    cfg = dict(DEFAULT_CONFIG)
+    user = read_json(CONFIG_PATH, {}) or {}
+    cfg.update(user)
+    return cfg
+
+
+def load_state() -> dict[str, Any]:
+    state = read_json(STATE_PATH, None)
+    if isinstance(state, dict):
+        state.setdefault("events", {})
+        state.setdefault("runs", [])
+        return state
+    return {"events": {}, "runs": []}
+
+
+def save_state(state: dict[str, Any]) -> None:
+    # Keep only last 50 run summaries.
+    runs = state.get("runs") or []
+    state["runs"] = runs[-50:]
+    write_json_atomic(STATE_PATH, state)
+
+
+def log_line(cfg: dict[str, Any], message: str) -> None:
+    path = Path(cfg.get("log_path") or str(BASE_DIR / "watch.log"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stamp = iso(utcnow())
+    with path.open("a") as f:
+        f.write(f"{stamp} {message}\n")
+
+
+def load_token(path: Path) -> dict[str, Any]:
+    token = read_json(path, None)
+    if not isinstance(token, dict):
+        die(f"calendar token missing or invalid: {path}")
+    return token
+
+
+def load_client_secret(path: Path) -> dict[str, str]:
+    raw = read_json(path, None)
+    if not isinstance(raw, dict):
+        die(f"Google client secret missing or invalid: {path}")
+    conf = raw.get("installed") or raw.get("web") or raw
+    if not conf.get("client_id"):
+        die(f"client_id missing in {path}")
+    return {"client_id": conf["client_id"], "client_secret": conf.get("client_secret", "")}
+
+
+def token_expired(token: dict[str, Any]) -> bool:
+    created = token.get("created_at")
+    expires_in = int(token.get("expires_in") or 3600)
+    if not created:
+        return True
+    try:
+        created_dt = parse_google_time(str(created))
+    except Exception:
+        return True
+    # Refresh 5 minutes early.
+    return utcnow() >= created_dt + dt.timedelta(seconds=max(0, expires_in - 300))
+
+
+def refresh_token_expires_at(token: dict[str, Any]) -> dt.datetime | None:
+    explicit = token.get("refresh_token_expires_at")
+    if explicit:
+        try:
+            return parse_google_time(str(explicit))
+        except Exception:
+            return None
+    created = token.get("refresh_token_created_at") or token.get("created_at")
+    ttl = token.get("refresh_token_expires_in")
+    if not created or ttl is None:
+        return None
+    try:
+        created_dt = parse_google_time(str(created))
+        return created_dt + dt.timedelta(seconds=int(ttl))
+    except Exception:
+        return None
+
+
+def refresh_token_status(token: dict[str, Any], now: dt.datetime | None = None) -> dict[str, Any]:
+    expires_at = refresh_token_expires_at(token)
+    if not expires_at:
+        return {"known": False}
+    now = now or utcnow()
+    seconds = int((expires_at - now).total_seconds())
+    out: dict[str, Any] = {
+        "known": True,
+        "expires_at": iso(expires_at),
+        "expires_in_seconds": seconds,
+    }
+    if seconds <= 0:
+        out["severity"] = "expired"
+        out["message"] = "Google Calendar refresh token is expired; rerun OAuth consent."
+    elif seconds <= 24 * 3600:
+        out["severity"] = "critical"
+        out["message"] = "Google Calendar refresh token expires within 24 hours; rerun OAuth consent soon."
+    elif seconds <= 3 * 24 * 3600:
+        out["severity"] = "warning"
+        out["message"] = "Google Calendar refresh token expires within 3 days."
+    else:
+        out["severity"] = "ok"
+    return out
+
+
+def ensure_refresh_token_metadata(token: dict[str, Any], token_path: Path) -> dict[str, Any]:
+    if token.get("refresh_token") and token.get("refresh_token_expires_in") and not token.get("refresh_token_created_at"):
+        token["refresh_token_created_at"] = token.get("created_at") or iso(utcnow())
+        expires_at = refresh_token_expires_at(token)
+        if expires_at:
+            token["refresh_token_expires_at"] = iso(expires_at)
+        write_json_atomic(token_path, token)
+    return token
+
+
+def refresh_token(token_path: Path, client_secret_path: Path) -> dict[str, Any]:
+    token = ensure_refresh_token_metadata(load_token(token_path), token_path)
+    if token.get("access_token") and not token_expired(token):
+        return token
+    refresh = token.get("refresh_token")
+    if not refresh:
+        die("calendar token has no refresh_token; re-run OAuth setup")
+    client = load_client_secret(client_secret_path)
+    form = {
+        "grant_type": "refresh_token",
+        "client_id": client["client_id"],
+        "refresh_token": refresh,
+    }
+    if client.get("client_secret"):
+        form["client_secret"] = client["client_secret"]
+    req = urllib.request.Request(
+        TOKEN_URL,
+        data=urllib.parse.urlencode(form).encode(),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            new_fields = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")
+        die(f"Google token refresh failed HTTP {e.code}: {body[:300]}")
+    old_refresh = refresh
+    token.update(new_fields)
+    token["created_at"] = iso(utcnow())
+    # Google does not return refresh_token on refresh; preserve the old one.
+    token["refresh_token"] = token.get("refresh_token") or old_refresh
+    if token.get("refresh_token") != old_refresh or not token.get("refresh_token_created_at"):
+        token["refresh_token_created_at"] = token["created_at"]
+    if token.get("refresh_token_expires_in"):
+        expires_at = refresh_token_expires_at(token)
+        if expires_at:
+            token["refresh_token_expires_at"] = iso(expires_at)
+    write_json_atomic(token_path, token)
+    return token
+
+
+def get_json(url: str, access_token: str) -> dict[str, Any]:
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")
+        raise RuntimeError(f"Google Calendar HTTP {e.code}: {body[:300]}")
+
+
+def extract_meet_url(event: dict[str, Any]) -> str | None:
+    conf = event.get("conferenceData") or {}
+    for ep in conf.get("entryPoints") or []:
+        uri = ep.get("uri") or ""
+        if ep.get("entryPointType") == "video" and "meet.google.com" in uri:
+            return MEET_RE.search(uri).group(0) if MEET_RE.search(uri) else uri
+    hangout = event.get("hangoutLink") or ""
+    if "meet.google.com" in hangout:
+        return MEET_RE.search(hangout).group(0) if MEET_RE.search(hangout) else hangout
+    for key in ("location", "description"):
+        text = event.get(key) or ""
+        m = MEET_RE.search(text)
+        if m:
+            return m.group(0)
+    return None
+
+
+def meet_code(url: str) -> str:
+    return url.rstrip("/").split("/")[-1].split("?")[0]
+
+
+def list_events(cfg: dict[str, Any], access_token: str) -> list[dict[str, Any]]:
+    now = utcnow()
+    time_max = now + dt.timedelta(hours=float(cfg.get("lookahead_hours", 24)))
+    out: list[dict[str, Any]] = []
+    for cal_id in cfg.get("calendar_ids") or ["primary"]:
+        params = {
+            "timeMin": iso(now),
+            "timeMax": iso(time_max),
+            "singleEvents": "true",
+            "orderBy": "startTime",
+            "maxResults": "50",
+            "fields": "items(id,status,summary,start,end,hangoutLink,conferenceData(entryPoints),location,description,updated,creator(email),organizer(email),attendees(email)),nextPageToken",
+        }
+        page_token = None
+        while True:
+            q = dict(params)
+            if page_token:
+                q["pageToken"] = page_token
+            url = CALENDAR_EVENTS_URL.format(calendar_id=urllib.parse.quote(str(cal_id), safe="")) + "?" + urllib.parse.urlencode(q)
+            data = get_json(url, access_token)
+            for ev in data.get("items") or []:
+                ev["_calendar_id"] = cal_id
+                out.append(ev)
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+    return out
+
+
+def normalized_event(event: dict[str, Any]) -> dict[str, Any] | None:
+    if event.get("status") == "cancelled":
+        return None
+    start_info = event.get("start") or {}
+    end_info = event.get("end") or {}
+    if not start_info.get("dateTime"):
+        return None  # Skip all-day/no-time events.
+    meet = extract_meet_url(event)
+    if not meet:
+        return None
+    return {
+        "event_id": event.get("id"),
+        "calendar_id": event.get("_calendar_id", "primary"),
+        "title": event.get("summary") or "(no title)",
+        "start": iso(parse_google_time(start_info["dateTime"])),
+        "end": iso(parse_google_time(end_info["dateTime"])) if end_info.get("dateTime") else None,
+        "meet_url": meet,
+        "meet_code": meet_code(meet),
+        "updated": event.get("updated"),
+        "email_addresses": event_email_addresses(event),
+    }
+
+
+def event_email_addresses(event: dict[str, Any]) -> list[str]:
+    emails: set[str] = set()
+    for key in ("creator", "organizer"):
+        email = ((event.get(key) or {}).get("email") or "").strip().lower()
+        if email:
+            emails.add(email)
+    for attendee in event.get("attendees") or []:
+        email = ((attendee or {}).get("email") or "").strip().lower()
+        if email:
+            emails.add(email)
+    for key in ("location", "description"):
+        for match in EMAIL_RE.finditer(event.get(key) or ""):
+            emails.add(match.group(0).strip().lower())
+    return sorted(emails)
+
+
+def blocked_email_domains(cfg: dict[str, Any]) -> list[str]:
+    domains = cfg.get("blocked_email_domains") or []
+    out = []
+    for domain in domains:
+        normalized = str(domain).strip().lower()
+        if normalized.startswith("@"):
+            normalized = normalized[1:]
+        if normalized:
+            out.append(normalized)
+    return out
+
+
+def blocked_email_match(ev: dict[str, Any], cfg: dict[str, Any]) -> dict[str, str] | None:
+    domains = blocked_email_domains(cfg)
+    if not domains:
+        return None
+    for email in ev.get("email_addresses") or []:
+        email_l = str(email).strip().lower()
+        local, sep, domain = email_l.rpartition("@")
+        if not sep or not local:
+            continue
+        for blocked in domains:
+            if domain == blocked or domain.endswith("." + blocked):
+                return {"email": email_l, "domain": blocked}
+    return None
+
+
+def event_key(ev: dict[str, Any]) -> str:
+    return f"{ev.get('calendar_id','primary')}:{ev['event_id']}"
+
+
+def within_join_window(ev: dict[str, Any], cfg: dict[str, Any], now: dt.datetime) -> tuple[bool, float]:
+    start = parse_google_time(ev["start"])
+    lead = dt.timedelta(minutes=float(cfg.get("join_lead_minutes", 2)))
+    grace = dt.timedelta(minutes=float(cfg.get("late_grace_minutes", 5)))
+    ok = (start - lead) <= now <= (start + grace)
+    return ok, (start - now).total_seconds()
+
+
+def already_active_meeting(meet_code_value: str) -> bool:
+    try:
+        p = subprocess.run([VEXA_MEET, "status"], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    except Exception:
+        return False
+    return meet_code_value in (p.stdout or "")
+
+
+def launch_event(ev: dict[str, Any], cfg: dict[str, Any], dry_run: bool) -> dict[str, Any]:
+    cmd = [str(cfg.get("vexa_meet") or VEXA_MEET), "start"]
+    if cfg.get("authenticated", True):
+        cmd.append("--authenticated")
+    if cfg.get("bot_name"):
+        cmd.extend(["--name", str(cfg["bot_name"])])
+    if not cfg.get("recording_enabled", True):
+        cmd.append("--no-record")
+    if not cfg.get("transcribe_enabled", True):
+        cmd.append("--no-transcribe")
+    timeout_arg_map = {
+        "max_runtime_minutes": "--max-runtime-minutes",
+        "wait_for_admission_minutes": "--wait-for-admission-minutes",
+        "wait_for_humans_minutes": "--wait-for-humans-minutes",
+        "leave_after_alone_minutes": "--leave-after-alone-minutes",
+        "silence_timeout_minutes": "--silence-timeout-minutes",
+    }
+    for cfg_key, arg_name in timeout_arg_map.items():
+        if cfg.get(cfg_key) is not None:
+            cmd.extend([arg_name, str(cfg[cfg_key])])
+    cmd.append(ev["meet_url"])
+    if dry_run:
+        return {"ok": True, "dry_run": True, "cmd": redacted_cmd(cmd)}
+    p = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+    return {
+        "ok": p.returncode == 0,
+        "returncode": p.returncode,
+        "stdout": p.stdout[-2000:],
+        "stderr": p.stderr[-2000:],
+        "cmd": redacted_cmd(cmd),
+    }
+
+
+def redacted_cmd(cmd: list[str]) -> list[str]:
+    # No secrets in this command, but keep function for future-proofing.
+    return cmd
+
+
+def run_once(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    if not cfg.get("enabled", True) and not args.force:
+        print("watcher disabled in config")
+        return 0
+    state = load_state()
+    token_path = Path(cfg.get("token_path") or TOKEN_PATH)
+    token = refresh_token(token_path, CLIENT_SECRET_PATH)
+    token_status = refresh_token_status(token)
+    events_raw = list_events(cfg, token["access_token"])
+    events = [ev for ev in (normalized_event(e) for e in events_raw) if ev]
+    now = utcnow()
+    joined = []
+    skipped = []
+    seen_keys = set()
+
+    for ev in events:
+        key = event_key(ev)
+        seen_keys.add(key)
+        prior = state["events"].get(key, {})
+        # Preserve launch/completion status, but update calendar metadata.
+        record = {**prior, **ev, "last_seen": iso(now)}
+        status = prior.get("status", "pending")
+        if status in {"joined", "launching", "completed"}:
+            record["status"] = status
+            state["events"][key] = record
+            skipped.append({"title": ev["title"], "meet_code": ev["meet_code"], "reason": f"already_{status}"})
+            continue
+        blocked = blocked_email_match(ev, cfg)
+        if blocked:
+            record["status"] = "blocked"
+            record["blocked_at"] = iso(now)
+            record["blocked_reason"] = f"email_domain:{blocked['domain']}"
+            record["blocked_email"] = blocked["email"]
+            state["events"][key] = record
+            skipped.append({
+                "title": ev["title"],
+                "meet_code": ev["meet_code"],
+                "reason": "blocked_email_domain",
+                "blocked_domain": blocked["domain"],
+                "blocked_email": blocked["email"],
+            })
+            continue
+        ok, starts_in = within_join_window(ev, cfg, now)
+        if not ok:
+            record["status"] = status if status != "failed" else "pending"
+            state["events"][key] = record
+            skipped.append({"title": ev["title"], "meet_code": ev["meet_code"], "reason": "outside_window", "starts_in_seconds": round(starts_in)})
+            continue
+        if already_active_meeting(ev["meet_code"]):
+            record.update({"status": "joined", "joined_at": iso(now), "reason": "already_active_in_vexa"})
+            state["events"][key] = record
+            skipped.append({"title": ev["title"], "meet_code": ev["meet_code"], "reason": "already_active_in_vexa"})
+            continue
+        record["status"] = "launching"
+        record["launching_at"] = iso(now)
+        state["events"][key] = record
+        save_state(state)
+        result = launch_event(ev, cfg, dry_run=args.dry_run)
+        if result.get("ok"):
+            record["status"] = "would_join" if args.dry_run else "joined"
+            record["joined_at"] = iso(now)
+            record["launch_result"] = result
+            joined.append({"title": ev["title"], "meet_code": ev["meet_code"], "dry_run": args.dry_run, "starts_in_seconds": round(starts_in), "cmd": result.get("cmd")})
+        else:
+            record["status"] = "failed"
+            record["failed_at"] = iso(now)
+            record["launch_result"] = result
+            joined.append({"title": ev["title"], "meet_code": ev["meet_code"], "error": result})
+        state["events"][key] = record
+
+    # Mark disappeared future pending events as missing, but do not touch joined.
+    for key, rec in list(state.get("events", {}).items()):
+        if key not in seen_keys and rec.get("status") in {"pending", "would_join", "failed"}:
+            rec["status"] = "missing"
+            rec["last_missing_at"] = iso(now)
+
+    run_summary = {
+        "ran_at": iso(now),
+        "dry_run": bool(args.dry_run),
+        "events_seen": len(events),
+        "joined_or_would_join": joined,
+        "skipped_count": len(skipped),
+        "skipped_preview": skipped[:10],
+    }
+    if token_status.get("known") and token_status.get("severity") != "ok":
+        run_summary["token_warning"] = token_status
+    state.setdefault("runs", []).append(run_summary)
+    save_state(state)
+    log_line(cfg, json.dumps(run_summary, ensure_ascii=False, sort_keys=True))
+    print(json.dumps(run_summary, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    state = load_state()
+    token_status = refresh_token_status(load_token(Path(cfg.get("token_path") or TOKEN_PATH)))
+    events = state.get("events", {})
+    counts: dict[str, int] = {}
+    for rec in events.values():
+        counts[rec.get("status", "unknown")] = counts.get(rec.get("status", "unknown"), 0) + 1
+    out = {
+        "config_path": str(CONFIG_PATH),
+        "state_path": str(STATE_PATH),
+        "log_path": cfg.get("log_path"),
+        "enabled": cfg.get("enabled"),
+        "calendar_ids": cfg.get("calendar_ids"),
+        "join_lead_minutes": cfg.get("join_lead_minutes"),
+        "late_grace_minutes": cfg.get("late_grace_minutes"),
+        "max_runtime_minutes": cfg.get("max_runtime_minutes"),
+        "wait_for_admission_minutes": cfg.get("wait_for_admission_minutes"),
+        "wait_for_humans_minutes": cfg.get("wait_for_humans_minutes"),
+        "leave_after_alone_minutes": cfg.get("leave_after_alone_minutes"),
+        "silence_timeout_minutes": cfg.get("silence_timeout_minutes"),
+        "blocked_email_domains": blocked_email_domains(cfg),
+        "calendar_token": token_status,
+        "event_status_counts": counts,
+        "last_run": (state.get("runs") or [None])[-1],
+    }
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_reset(args: argparse.Namespace) -> int:
+    state = load_state()
+    if args.all:
+        state = {"events": {}, "runs": []}
+    else:
+        for rec in state.get("events", {}).values():
+            if rec.get("status") in {"would_join", "failed", "missing"}:
+                rec["status"] = "pending"
+    save_state(state)
+    print(f"state reset: {STATE_PATH}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Poll Google Calendar and auto-join Vexa Meet events.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("once", help="poll calendar once and join due meetings")
+    p.add_argument("--dry-run", action="store_true", help="show what would join without launching Vexa")
+    p.add_argument("--force", action="store_true", help="run even if disabled in config")
+    p.set_defaults(fn=run_once)
+    p = sub.add_parser("status", help="show watcher config/state")
+    p.set_defaults(fn=cmd_status)
+    p = sub.add_parser("reset", help="reset failed/dry-run state")
+    p.add_argument("--all", action="store_true", help="clear all state")
+    p.set_defaults(fn=cmd_reset)
+    args = parser.parse_args(argv)
+    ensure_files()
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with LOCK_PATH.open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("another watcher run is active; exiting")
+            return 0
+        return int(args.fn(args) or 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Small local CLI wrapper for Will's Vexa meeting bot.
+
+Reads VEXA_API_KEY from /Users/am.will/Applications/vexa/.env and never prints it.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sys
+import textwrap
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+DEFAULT_VEXA_DIR = Path(os.environ.get("VEXA_DIR", "/Users/am.will/Applications/vexa"))
+DEFAULT_API_BASE = os.environ.get("VEXA_API_BASE", "http://localhost:8056").rstrip("/")
+DEFAULT_PLATFORM = "google_meet"
+DEFAULT_BOT_NAME = "Will's Meeting Bot"
+DEFAULT_NOTES_DIR = Path(os.environ.get("VEXA_NOTES_DIR", str(Path.home() / "Documents" / "Meeting Notes" / "Vexa")))
+DEFAULT_MAX_RUNTIME_MINUTES = 120
+DEFAULT_WAIT_FOR_ADMISSION_MINUTES = 15
+DEFAULT_WAIT_FOR_HUMANS_MINUTES = 15
+DEFAULT_LEAVE_AFTER_ALONE_MINUTES = 2
+DEFAULT_SILENCE_TIMEOUT_MINUTES = 60
+
+
+def minutes_to_ms(value: float | int) -> int:
+    return int(float(value) * 60 * 1000)
+
+
+def load_env_key(vexa_dir: Path = DEFAULT_VEXA_DIR) -> str:
+    env_path = vexa_dir / ".env"
+    if not env_path.exists():
+        die(f"Missing {env_path}. Set VEXA_DIR or run from the configured Vexa checkout.")
+    for raw in env_path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key.strip() == "VEXA_API_KEY":
+            value = value.strip().strip('"').strip("'")
+            if value:
+                return value
+    die(f"VEXA_API_KEY not found in {env_path}")
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def parse_meet_id(value: str) -> str:
+    value = value.strip()
+    if not value:
+        die("empty meeting id/url")
+    if value.startswith("http://") or value.startswith("https://"):
+        parsed = urllib.parse.urlparse(value)
+        if "meet.google.com" not in parsed.netloc:
+            die(f"not a Google Meet URL: {value}")
+        parts = [p for p in parsed.path.split("/") if p]
+        if not parts:
+            die(f"could not extract Meet code from URL: {value}")
+        value = parts[-1]
+    value = value.split("?", 1)[0].split("#", 1)[0].strip().strip("/")
+    if not re.fullmatch(r"[a-z]{3}-[a-z]{4}-[a-z]{3}", value):
+        # Vexa can accept other platform IDs, but warn for Google Meet typos.
+        print(f"warning: '{value}' does not look like a standard Google Meet code", file=sys.stderr)
+    return value
+
+
+def maybe_meeting_url(value: str) -> str:
+    if value.startswith("http://") or value.startswith("https://"):
+        return value
+    return f"https://meet.google.com/{parse_meet_id(value)}"
+
+
+def request(method: str, path: str, body: dict[str, Any] | None = None, *, api_base: str = DEFAULT_API_BASE) -> Any:
+    api_key = load_env_key()
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        api_base + path,
+        data=data,
+        headers={
+            "X-API-Key": api_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            text = resp.read().decode("utf-8", "replace")
+            if not text:
+                return {"_http_status": resp.status}
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                parsed.setdefault("_http_status", resp.status)
+            return parsed
+    except urllib.error.HTTPError as e:
+        text = e.read().decode("utf-8", "replace")
+        try:
+            parsed = json.loads(text) if text else {}
+        except Exception:
+            parsed = {"detail": text}
+        if isinstance(parsed, dict):
+            parsed["_http_status"] = e.code
+        raise RuntimeError(json.dumps(parsed, indent=2, ensure_ascii=False)) from None
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"Could not reach Vexa API at {api_base}: {e}") from None
+
+
+def fmt_time(seconds: float | int | None) -> str:
+    if seconds is None:
+        return "??:??"
+    try:
+        total = max(0, int(float(seconds)))
+    except Exception:
+        return "??:??"
+    h = total // 3600
+    m = (total % 3600) // 60
+    s = total % 60
+    return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def safe_filename(text: str) -> str:
+    text = re.sub(r"[^A-Za-z0-9._ -]+", "-", text).strip(" .-")
+    return text or "meeting"
+
+
+def transcript_text(data: dict[str, Any]) -> str:
+    segs = data.get("segments") or []
+    lines = []
+    for seg in segs:
+        speaker = seg.get("speaker") or "Speaker"
+        start = fmt_time(seg.get("start"))
+        text = (seg.get("text") or "").strip()
+        if text:
+            lines.append(f"[{start}] {speaker}: {text}")
+    return "\n".join(lines)
+
+
+def cmd_start(args: argparse.Namespace) -> None:
+    meeting_url = maybe_meeting_url(args.meeting)
+    native_id = parse_meet_id(args.meeting)
+    automatic_leave = {
+        "max_bot_time": minutes_to_ms(args.max_runtime_minutes),
+        "max_wait_for_admission": minutes_to_ms(args.wait_for_admission_minutes),
+        "no_one_joined_timeout": minutes_to_ms(args.wait_for_humans_minutes),
+        "max_time_left_alone": minutes_to_ms(args.leave_after_alone_minutes),
+        "max_silent_time": minutes_to_ms(args.silence_timeout_minutes),
+    }
+    payload = {
+        "meeting_url": meeting_url,
+        "platform": args.platform,
+        "native_meeting_id": native_id,
+        "bot_name": args.name,
+        "transcribe_enabled": not args.no_transcribe,
+        "recording_enabled": not args.no_record,
+        "transcription_tier": args.tier,
+        "authenticated": bool(args.authenticated),
+        "automatic_leave": automatic_leave,
+    }
+    try:
+        data = request("POST", "/bots", payload)
+    except RuntimeError as e:
+        die(str(e))
+    print("Started bot request")
+    print(f"  bot name: {args.name}")
+    print(f"  platform: {args.platform}")
+    print(f"  meeting:  {native_id}")
+    print(f"  status:   {data.get('status')}")
+    print(f"  id:       {data.get('id')}")
+    print("  leave policy:")
+    print(f"    max runtime:        {args.max_runtime_minutes:g} min")
+    print(f"    wait for admission: {args.wait_for_admission_minutes:g} min")
+    print(f"    wait for humans:    {args.wait_for_humans_minutes:g} min")
+    print(f"    leave after alone:  {args.leave_after_alone_minutes:g} min")
+    print(f"    silence timeout:    {args.silence_timeout_minutes:g} min")
+    if data.get("bot_container_id"):
+        print(f"  container:{data.get('bot_container_id')}")
+    print("\nNext: admit the bot in Google Meet, then run: vexa-meet status")
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    try:
+        data = request("GET", "/bots/status")
+    except RuntimeError as e:
+        die(str(e))
+    bots = data.get("running_bots") or []
+    if not bots:
+        print("No running bots.")
+        return
+    print(f"Running bots: {len(bots)}")
+    for b in bots:
+        print("-")
+        print(f"  container:      {b.get('container_name') or b.get('container_id')}")
+        print(f"  platform:       {b.get('platform')}")
+        print(f"  meeting:        {b.get('native_meeting_id')}")
+        print(f"  docker status:  {b.get('status')} / {b.get('normalized_status')}")
+        print(f"  meeting status: {b.get('meeting_status')}")
+        print(f"  start time:     {b.get('start_time')}")
+
+
+def cmd_stop(args: argparse.Namespace) -> None:
+    native_id = parse_meet_id(args.meeting)
+    try:
+        data = request("DELETE", f"/bots/{args.platform}/{native_id}")
+    except RuntimeError as e:
+        die(str(e))
+    print(f"Stop requested for {args.platform}/{native_id}")
+    if isinstance(data, dict) and data.get("message"):
+        print(f"  {data['message']}")
+
+
+def cmd_transcript(args: argparse.Namespace) -> None:
+    native_id = parse_meet_id(args.meeting)
+    try:
+        data = request("GET", f"/transcripts/{args.platform}/{native_id}")
+    except RuntimeError as e:
+        die(str(e))
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return
+    text = transcript_text(data)
+    seg_count = len(data.get("segments") or [])
+    print(f"Transcript for {args.platform}/{native_id}")
+    print(f"  status:   {data.get('status')}")
+    print(f"  segments: {seg_count}")
+    if not text:
+        print("\nNo transcript text yet.")
+        return
+    if args.output:
+        out = Path(args.output).expanduser()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text + "\n")
+        print(f"  saved:    {out}")
+    else:
+        print("\n" + text)
+
+
+def cmd_note(args: argparse.Namespace) -> None:
+    native_id = parse_meet_id(args.meeting)
+    try:
+        data = request("GET", f"/transcripts/{args.platform}/{native_id}")
+    except RuntimeError as e:
+        die(str(e))
+    text = transcript_text(data)
+    created = data.get("start_time") or dt.datetime.now().isoformat(timespec="seconds")
+    date_prefix = created[:10] if isinstance(created, str) and len(created) >= 10 else dt.date.today().isoformat()
+    title = args.title or f"Meeting {native_id}"
+    md = f"""# {title}
+
+- Platform: {args.platform}
+- Meeting ID: {native_id}
+- Status: {data.get('status')}
+- Start: {data.get('start_time')}
+- End: {data.get('end_time')}
+- Segments: {len(data.get('segments') or [])}
+
+## Summary
+
+TODO: generate summary from transcript.
+
+## Decisions
+
+- TODO
+
+## Action Items
+
+- TODO
+
+## Transcript
+
+{text or '_No transcript text yet._'}
+"""
+    out = Path(args.output).expanduser() if args.output else DEFAULT_NOTES_DIR / f"{date_prefix} {safe_filename(title)} {native_id}.md"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(md)
+    print(f"Saved note: {out}")
+
+
+def cmd_auth_session(args: argparse.Namespace) -> None:
+    """Start a persistent remote browser session for Google login."""
+    try:
+        data = request("POST", "/bots", {"mode": "browser_session"})
+    except RuntimeError as e:
+        die(str(e))
+    meeting_id = data.get("id")
+    if not meeting_id:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        die("browser session started but response did not include id")
+    print("Started authenticated-browser setup session")
+    print(f"  session id: {meeting_id}")
+    print(f"  status:     {data.get('status')}")
+    print(f"  container:  {data.get('bot_container_id')}")
+    print(f"  open:       {DEFAULT_API_BASE}/b/{meeting_id}")
+    print("\nLog into the bot Google account in that remote browser, then click 'Save Storage' or run:")
+    print(f"  vexa-meet auth-save {meeting_id}")
+
+
+def cmd_auth_save(args: argparse.Namespace) -> None:
+    token = str(args.session)
+    try:
+        data = request("POST", f"/b/{token}/save")
+    except RuntimeError as e:
+        die(str(e))
+    print(f"Save requested for browser session {token}")
+    if isinstance(data, dict):
+        msg = data.get("message") or data.get("detail")
+        if msg:
+            print(f"  {msg}")
+        else:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def cmd_auth_stop(args: argparse.Namespace) -> None:
+    # Browser-session rows are normal meetings whose platform-specific id is opaque,
+    # so stop by Docker/container name through runtime-api is not exposed here. Use
+    # the API's browser save first, then let idle cleanup handle it or stop container manually.
+    token = str(args.session)
+    try:
+        request("POST", f"/b/{token}/save")
+        print(f"Saved browser session {token}.")
+    except RuntimeError as e:
+        print(f"warning: save failed before stop: {e}", file=sys.stderr)
+    print("To close the setup browser, use Docker if needed:")
+    print("  docker stop $(docker ps --format '{{.Names}}' | grep '^browser-session-')")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="vexa-meet",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Control Will's local Vexa Google Meet bot.",
+        epilog=textwrap.dedent(f"""
+        Examples:
+          vexa-meet start https://meet.google.com/abc-defg-hij
+          vexa-meet start --authenticated https://meet.google.com/abc-defg-hij
+          vexa-meet start --authenticated --wait-for-humans-minutes 15 --leave-after-alone-minutes 2 https://meet.google.com/abc-defg-hij
+          vexa-meet status
+          vexa-meet transcript abc-defg-hij
+          vexa-meet note abc-defg-hij --title "Project Sync"
+          vexa-meet stop abc-defg-hij
+          vexa-meet auth-session
+          vexa-meet auth-save 2
+
+        Defaults:
+          bot name: {DEFAULT_BOT_NAME}
+          leave policy: max runtime {DEFAULT_MAX_RUNTIME_MINUTES}m, wait for humans {DEFAULT_WAIT_FOR_HUMANS_MINUTES}m, leave after alone {DEFAULT_LEAVE_AFTER_ALONE_MINUTES}m, silence timeout {DEFAULT_SILENCE_TIMEOUT_MINUTES}m
+          API:      {DEFAULT_API_BASE}
+          Vexa dir: {DEFAULT_VEXA_DIR}
+        """).strip(),
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    common_platform = argparse.ArgumentParser(add_help=False)
+    common_platform.add_argument("--platform", default=DEFAULT_PLATFORM, help="default: google_meet")
+
+    s = sub.add_parser("start", parents=[common_platform], help="start/join a Google Meet bot")
+    s.add_argument("meeting", help="Google Meet URL or code")
+    s.add_argument("--name", default=DEFAULT_BOT_NAME, help=f"bot display name; default: {DEFAULT_BOT_NAME}")
+    s.add_argument("--tier", default="realtime", help="transcription tier; default: realtime")
+    s.add_argument("--no-record", action="store_true", help="disable recording")
+    s.add_argument("--no-transcribe", action="store_true", help="disable transcription")
+    s.add_argument("--authenticated", action="store_true", help="use saved bot Google browser session")
+    s.add_argument("--max-runtime-minutes", type=float, default=DEFAULT_MAX_RUNTIME_MINUTES, help=f"hard cap before forced stop; default: {DEFAULT_MAX_RUNTIME_MINUTES}")
+    s.add_argument("--wait-for-admission-minutes", type=float, default=DEFAULT_WAIT_FOR_ADMISSION_MINUTES, help=f"max wait in Google Meet lobby/admission; default: {DEFAULT_WAIT_FOR_ADMISSION_MINUTES}")
+    s.add_argument("--wait-for-humans-minutes", type=float, default=DEFAULT_WAIT_FOR_HUMANS_MINUTES, help=f"after joining, wait this long for another participant before leaving; default: {DEFAULT_WAIT_FOR_HUMANS_MINUTES}")
+    s.add_argument("--leave-after-alone-minutes", type=float, default=DEFAULT_LEAVE_AFTER_ALONE_MINUTES, help=f"after humans were present, leave if bot is alone this long; default: {DEFAULT_LEAVE_AFTER_ALONE_MINUTES}")
+    s.add_argument("--silence-timeout-minutes", type=float, default=DEFAULT_SILENCE_TIMEOUT_MINUTES, help=f"leave after continuous meeting-audio silence; set 0 to disable; default: {DEFAULT_SILENCE_TIMEOUT_MINUTES}")
+    s.set_defaults(fn=cmd_start)
+
+    s = sub.add_parser("status", help="show running bots")
+    s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("stop", parents=[common_platform], help="stop a bot by Meet URL/code")
+    s.add_argument("meeting", help="Google Meet URL or code")
+    s.set_defaults(fn=cmd_stop)
+
+    s = sub.add_parser("transcript", parents=[common_platform], help="print/save transcript")
+    s.add_argument("meeting", help="Google Meet URL or code")
+    s.add_argument("--json", action="store_true", help="print raw JSON")
+    s.add_argument("-o", "--output", help="save plain transcript text to file")
+    s.set_defaults(fn=cmd_transcript)
+
+    s = sub.add_parser("note", parents=[common_platform], help="save a markdown meeting-note file from transcript")
+    s.add_argument("meeting", help="Google Meet URL or code")
+    s.add_argument("--title", help="note title")
+    s.add_argument("-o", "--output", help="markdown output path")
+    s.set_defaults(fn=cmd_note)
+
+    s = sub.add_parser("auth-session", help="start remote browser for bot Google login")
+    s.set_defaults(fn=cmd_auth_session)
+
+    s = sub.add_parser("auth-save", help="save remote browser session storage")
+    s.add_argument("session", help="browser session id or token, e.g. 2")
+    s.set_defaults(fn=cmd_auth_save)
+
+    s = sub.add_parser("auth-stop", help="save and show how to close browser-session containers")
+    s.add_argument("session", help="browser session id or token, e.g. 2")
+    s.set_defaults(fn=cmd_auth_stop)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args.fn(args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

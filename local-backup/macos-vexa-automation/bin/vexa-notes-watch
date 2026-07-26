@@ -1,0 +1,1076 @@
+#!/usr/bin/env python3
+"""Post-meeting note automation for local Vexa.
+
+Polls completed Vexa meetings launched by vexa-calendar-watch, saves raw
+transcripts, and uses `codex exec` in headless/non-interactive mode to generate
+summary notes and action items.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import difflib
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+sys.path.insert(0, str(HOME / ".local" / "lib"))
+import vexa_speaker_normalization as speaker_norm
+
+BASE_DIR = HOME / ".hermes" / "vexa-notes-watch"
+STATE_PATH = BASE_DIR / "state.json"
+LOCK_PATH = BASE_DIR / "watch.lock"
+LOG_PATH = BASE_DIR / "watch.log"
+CALENDAR_STATE_PATH = HOME / ".hermes" / "vexa-calendar-watch" / "state.json"
+MEETINGS_DIR = HOME / "Applications" / "Meetings"
+DOCUMENTS_MEETINGS_DIR = HOME / "Documents" / "Meetings"
+# Legacy dirs are still created for compatibility with older state/status, but
+# new bot artifacts are written into Documents/Meetings/<meet-code>/.
+OUTPUT_DIR = MEETINGS_DIR
+NOTES_DIR = MEETINGS_DIR
+VEXA_MEET = HOME / ".local" / "bin" / "vexa-meet"
+CODEX = Path("/opt/homebrew/bin/codex")
+
+CAPTION_MIN_OVERRIDE_SCORE = 0.82
+CAPTION_MIN_SCORE_MARGIN = 0.15
+CAPTION_MIN_TEXT_SCORE = 0.72
+CAPTION_MIN_TIME_SCORE = 0.35
+CAPTION_MIN_TEXT_CHARS = 12
+CAPTION_MIN_TEXT_TOKENS = 3
+CAPTION_MIN_COVERAGE_RATIO = 0.35
+CAPTION_EARLY_TOLERANCE_SECONDS = 2.0
+CAPTION_LATE_TOLERANCE_SECONDS = 8.0
+CAPTION_CONTINUITY_WINDOW_SECONDS = 20.0
+CAPTION_MAX_RELATIVE_SECONDS = 6 * 60 * 60
+CAPTION_MISSING_TEXT_SCORE = 0.60
+CAPTION_DERIVED_DURATION_SECONDS = 3.0
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def ensure_dirs() -> None:
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
+    MEETINGS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def load_json(path: Path, default: Any) -> Any:
+    try:
+        if path.exists():
+            return json.loads(path.read_text())
+    except Exception:
+        pass
+    return default
+
+
+def save_json(path: Path, obj: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n")
+    tmp.replace(path)
+
+
+def append_log(obj: Any) -> None:
+    ensure_dirs()
+    with LOG_PATH.open("a") as f:
+        f.write(now_iso() + " " + json.dumps(obj, sort_keys=True) + "\n")
+
+
+def sanitize_part(s: str, fallback: str = "meeting") -> str:
+    s = (s or "").strip()
+    s = re.sub(r"[^A-Za-z0-9._ -]+", "", s)
+    s = re.sub(r"\s+", " ", s).strip(" .-_")
+    if not s:
+        s = fallback
+    return s[:80]
+
+
+def date_part(iso_value: str | None) -> str:
+    if not iso_value:
+        return datetime.now().strftime("%Y-%m-%d")
+    try:
+        # Watcher state uses UTC Z. Keep filename date simple/local-ish; date is enough.
+        return iso_value[:10]
+    except Exception:
+        return datetime.now().strftime("%Y-%m-%d")
+
+
+def meeting_folder_name(meet_code: str | None, fallback: str = "meeting") -> str:
+    code = (meet_code or "").strip()
+    if code:
+        return sanitize_part(code, fallback)
+    return sanitize_part(fallback, "meeting")
+
+
+def meeting_dir_for_event(event: dict[str, Any]) -> Path:
+    return MEETINGS_DIR / meeting_folder_name(event.get("meet_code"), event.get("title") or "meeting")
+
+
+def transcript_paths(event: dict[str, Any]) -> tuple[Path, Path]:
+    folder = meeting_dir_for_event(event)
+    return folder / "normalized.transcript.md", folder / "summary.md"
+
+
+def email_draft_path(event: dict[str, Any]) -> Path:
+    return meeting_dir_for_event(event) / "email-draft.md"
+
+
+BOT_EMAILS = {
+    "amwill.catchall@gmail.com",
+}
+
+
+def participant_email_addresses(event: dict[str, Any]) -> list[str]:
+    emails = event.get("email_addresses") or event.get("attendees") or event.get("participants") or []
+    out: list[str] = []
+    seen: set[str] = set()
+    if not isinstance(emails, list):
+        return out
+    for item in emails:
+        if isinstance(item, str):
+            email = item.strip()
+        elif isinstance(item, dict):
+            email = str(item.get("email") or item.get("email_address") or item.get("address") or "").strip()
+        else:
+            continue
+        if not email or "@" not in email:
+            continue
+        key = email.lower()
+        if key in BOT_EMAILS or key in seen:
+            continue
+        seen.add(key)
+        out.append(email)
+    return out
+
+
+def markdown_section(markdown: str, heading: str) -> str:
+    pattern = re.compile(
+        rf"^##\s+{re.escape(heading)}\s*$\n(?P<body>.*?)(?=^##\s+|\Z)",
+        re.IGNORECASE | re.MULTILINE | re.DOTALL,
+    )
+    match = pattern.search(markdown or "")
+    return (match.group("body").strip() if match else "")
+
+
+def build_email_draft(event: dict[str, Any], summary_text: str, recipients: list[str]) -> str:
+    title = event.get("title") or event.get("meet_code") or "meeting"
+    follow_up = markdown_section(summary_text, "Follow-up Draft")
+    if not follow_up:
+        follow_up = "\n".join([
+            "Hi all,",
+            "",
+            f"Sharing the notes from {title} below.",
+            "",
+            "Thanks,",
+            "Will",
+        ])
+    return "\n".join([
+        "# Email Draft",
+        "",
+        f"To: {', '.join(recipients)}",
+        f"Subject: Follow-up: {title}",
+        "",
+        "## Body",
+        "",
+        follow_up,
+        "",
+        "---",
+        "",
+        "## Meeting Notes",
+        "",
+        summary_text.strip(),
+        "",
+    ])
+
+
+def ensure_email_draft(event: dict[str, Any], summary_path: Path, overwrite: bool = False) -> dict[str, Any]:
+    path = email_draft_path(event)
+    recipients = participant_email_addresses(event)
+    if path.exists() and not overwrite:
+        return {"ok": True, "path": str(path), "status": "already_exists", "recipients": recipients}
+    try:
+        summary_text = summary_path.read_text()
+    except Exception as e:
+        return {"ok": False, "path": str(path), "error": f"{type(e).__name__}: {e}"}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(build_email_draft(event, summary_text, recipients))
+    return {"ok": True, "path": str(path), "status": "written", "recipients": recipients}
+
+
+def write_source_manifest(path: Path, source: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(source, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+
+
+def existing_path(value: str | None) -> Path | None:
+    if not value:
+        return None
+    path = Path(value)
+    return path if path.exists() else None
+
+
+def copy_if_needed(src: Path | None, dest: Path) -> bool:
+    if not src:
+        return False
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if src.resolve() == dest.resolve():
+            return True
+    except Exception:
+        pass
+    if not dest.exists():
+        shutil.copy2(src, dest)
+    return dest.exists()
+
+
+def migrate_completed_outputs(ev: dict[str, Any], rec: dict[str, Any], raw_path: Path, summary_path: Path) -> bool:
+    meeting_dir = meeting_dir_for_event(ev)
+    copied_summary = copy_if_needed(existing_path(rec.get("note_path")), summary_path)
+    copy_if_needed(existing_path(rec.get("raw_path")), raw_path)
+    copy_if_needed(existing_path(rec.get("speaker_normalization_path")), meeting_dir / "speaker-normalization.json")
+    write_source_manifest(meeting_dir / "source.json", {
+        "source": "vexa_bot",
+        "title": ev.get("title"),
+        "meet_code": ev.get("meet_code"),
+        "meet_url": ev.get("meet_url"),
+        "calendar_start": ev.get("start"),
+        "calendar_end": ev.get("end"),
+        "migrated_from": {
+            "raw_path": rec.get("raw_path"),
+            "note_path": rec.get("note_path"),
+            "speaker_normalization_path": rec.get("speaker_normalization_path"),
+        },
+        "generated_at": now_iso(),
+        "raw_transcript_path": str(raw_path),
+        "summary_path": str(summary_path),
+    })
+    if copied_summary:
+        rec["meeting_dir"] = str(meeting_dir)
+        rec["raw_path"] = str(raw_path)
+        rec["note_path"] = str(summary_path)
+        audit_path = meeting_dir / "speaker-normalization.json"
+        if audit_path.exists():
+            rec["speaker_normalization_path"] = str(audit_path)
+    return copied_summary
+
+
+def parse_transcript(output: str) -> dict[str, Any]:
+    status_match = re.search(r"^\s*status:\s*(\S+)\s*$", output, re.MULTILINE)
+    seg_match = re.search(r"^\s*segments:\s*(\d+)\s*$", output, re.MULTILINE)
+    status = status_match.group(1) if status_match else "unknown"
+    segments = int(seg_match.group(1)) if seg_match else 0
+    # Transcript lines usually begin after the header blank line and with [mm:ss].
+    lines = output.splitlines()
+    transcript_lines = []
+    capture = False
+    for line in lines:
+        if re.match(r"^\[\d{2}:\d{2}\]", line):
+            capture = True
+        if capture:
+            transcript_lines.append(line)
+    text = "\n".join(transcript_lines).strip()
+    return {"status": status, "segments": segments, "text": text}
+
+
+def normalize_text_for_match(value: str | None) -> str:
+    text = (value or "").lower()
+    text = re.sub(r"[^a-z0-9\s']+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def text_tokens(value: str | None) -> set[str]:
+    return {tok for tok in normalize_text_for_match(value).split() if tok}
+
+
+def text_similarity(a: str | None, b: str | None) -> float:
+    clean_a = normalize_text_for_match(a)
+    clean_b = normalize_text_for_match(b)
+    if not clean_a or not clean_b:
+        return 0.0
+    seq = difflib.SequenceMatcher(None, clean_a, clean_b).ratio()
+    tokens_a = text_tokens(clean_a)
+    tokens_b = text_tokens(clean_b)
+    if not tokens_a or not tokens_b:
+        token_score = 0.0
+    else:
+        # Use containment as well as Jaccard because captions may be a shorter
+        # evolving phrase inside a longer Whisper segment.
+        token_score = max(
+            len(tokens_a & tokens_b) / len(tokens_a | tokens_b),
+            len(tokens_a & tokens_b) / min(len(tokens_a), len(tokens_b)),
+        )
+    substring_bonus = 1.0 if clean_a in clean_b or clean_b in clean_a else 0.0
+    return max(seq, token_score, substring_bonus)
+
+
+def caption_time_seconds(caption: dict[str, Any]) -> float | None:
+    value = caption.get("relative_timestamp_ms")
+    if value is None:
+        value = caption.get("timestamp_ms")
+    try:
+        return float(value) / 1000.0 if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def usable_caption_time_seconds(caption: dict[str, Any]) -> float | None:
+    ts = caption_time_seconds(caption)
+    if ts is None:
+        return None
+    # Some captured Google Meet caption events have epoch-like millisecond
+    # values mixed into the relative timestamp field. Keep only meeting-relative
+    # values for alignment/reconstruction.
+    if ts < 0 or ts > CAPTION_MAX_RELATIVE_SECONDS:
+        return None
+    return ts
+
+
+def segment_time_bounds(segment: dict[str, Any]) -> tuple[float, float]:
+    try:
+        start = float(segment.get("start") or 0.0)
+    except (TypeError, ValueError):
+        start = 0.0
+    try:
+        end = float(segment.get("end") if segment.get("end") is not None else start)
+    except (TypeError, ValueError):
+        end = start
+    if end < start:
+        end = start
+    return start, end
+
+
+def caption_time_score(segment: dict[str, Any], caption_time: float | None) -> float:
+    if caption_time is None:
+        return 0.0
+    start, end = segment_time_bounds(segment)
+    if start - CAPTION_EARLY_TOLERANCE_SECONDS <= caption_time <= end + CAPTION_LATE_TOLERANCE_SECONDS:
+        return 1.0
+    if caption_time < start:
+        gap = (start - CAPTION_EARLY_TOLERANCE_SECONDS) - caption_time
+    else:
+        gap = caption_time - (end + CAPTION_LATE_TOLERANCE_SECONDS)
+    # Decay to zero after another continuity window.
+    return max(0.0, 1.0 - (gap / CAPTION_CONTINUITY_WINDOW_SECONDS))
+
+
+def normalize_speaker_name(value: str | None) -> str:
+    speaker = re.sub(r"\s+", " ", (value or "").strip())
+    # Google captions sometimes include presentational suffixes. Keep this very
+    # conservative: remove only generic parenthetical/non-name status markers.
+    speaker = re.sub(r"\s*\((?:you|presenting|speaking)\)\s*$", "", speaker, flags=re.I).strip()
+    return speaker
+
+
+def weak_caption_text(text: str | None) -> bool:
+    clean = normalize_text_for_match(text)
+    tokens = clean.split()
+    return len(clean) < CAPTION_MIN_TEXT_CHARS or len(tokens) < CAPTION_MIN_TEXT_TOKENS
+
+
+def caption_coverage_ratio(segment_text: str | None, caption_text: str | None) -> float:
+    segment_tokens = text_tokens(segment_text)
+    caption_tokens = text_tokens(caption_text)
+    if not segment_tokens or not caption_tokens:
+        return 0.0
+    return len(segment_tokens & caption_tokens) / max(1, len(segment_tokens))
+
+
+def low_caption_coverage(segment_text: str | None, caption_text: str | None) -> bool:
+    clean_segment = normalize_text_for_match(segment_text)
+    clean_caption = normalize_text_for_match(caption_text)
+    if len(clean_segment) < 40:
+        return False
+    token_coverage = caption_coverage_ratio(segment_text, caption_text)
+    char_coverage = len(clean_caption) / max(1, len(clean_segment))
+    return token_coverage < CAPTION_MIN_COVERAGE_RATIO or char_coverage < CAPTION_MIN_COVERAGE_RATIO
+
+
+def caption_candidate_score(segment: dict[str, Any], caption: dict[str, Any], same_speaker_nearby: int = 0) -> dict[str, Any]:
+    caption_text = caption.get("caption_text") or caption.get("text") or ""
+    caption_time = caption_time_seconds(caption)
+    t_score = text_similarity(segment.get("text") or "", caption_text)
+    time_score = caption_time_score(segment, caption_time)
+    continuity_score = min(1.0, same_speaker_nearby / 3.0)
+    score = (0.55 * t_score) + (0.35 * time_score) + (0.10 * continuity_score)
+    return {
+        "speaker": normalize_speaker_name(caption.get("participant_name") or caption.get("speaker") or ""),
+        "caption_text": caption_text,
+        "caption_time": caption_time,
+        "caption": caption,
+        "text_score": round(t_score, 4),
+        "time_score": round(time_score, 4),
+        "continuity_score": round(continuity_score, 4),
+        "score": round(score, 4),
+    }
+
+
+def nearby_caption_events(segment: dict[str, Any], captions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    start, end = segment_time_bounds(segment)
+    out = []
+    for caption in captions:
+        ts = usable_caption_time_seconds(caption)
+        if ts is None:
+            continue
+        if start - CAPTION_CONTINUITY_WINDOW_SECONDS <= ts <= end + CAPTION_CONTINUITY_WINDOW_SECONDS:
+            out.append(caption)
+    return out
+
+
+def caption_sequence(captions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return stable, de-duplicated caption lines in meeting-relative order."""
+    ordered = []
+    seen: set[tuple[str, str]] = set()
+    known_speakers = {
+        normalize_speaker_name(c.get("participant_name") or c.get("speaker") or "")
+        for c in captions
+        if normalize_speaker_name(c.get("participant_name") or c.get("speaker") or "")
+    }
+    for caption in sorted(captions, key=lambda c: usable_caption_time_seconds(c) or 0.0):
+        ts = usable_caption_time_seconds(caption)
+        if ts is None:
+            continue
+        speaker = normalize_speaker_name(caption.get("participant_name") or caption.get("speaker") or "")
+        text = (caption.get("caption_text") or caption.get("text") or "").strip()
+        if not speaker or weak_caption_text(text):
+            continue
+        clean_text = normalize_text_for_match(text)
+        other_speaker_names = [
+            name for name in known_speakers
+            if name.lower() != speaker.lower() and normalize_text_for_match(name) in clean_text
+        ]
+        if other_speaker_names:
+            continue
+        key = (speaker.lower(), normalize_text_for_match(text))
+        if key in seen:
+            continue
+        seen.add(key)
+        c = dict(caption)
+        c["participant_name"] = speaker
+        c["caption_text"] = text
+        c["caption_time"] = ts
+        ordered.append(c)
+
+    pruned = []
+    normalized_by_speaker = [
+        (item, normalize_text_for_match(item["caption_text"]))
+        for item in ordered
+    ]
+    for item, clean in normalized_by_speaker:
+        tokens = clean.split()
+        token_count = len(tokens)
+        is_partial_revision = False
+        for other, other_clean in normalized_by_speaker:
+            if other is item:
+                continue
+            if normalize_speaker_name(other["participant_name"]).lower() != normalize_speaker_name(item["participant_name"]).lower():
+                continue
+            other_tokens_list = other_clean.split()
+            other_tokens = len(other_tokens_list)
+            if other_tokens < token_count or (other_tokens == token_count and len(other_clean) <= len(clean)):
+                continue
+            same_prefix = token_count >= 3 and tokens[:3] == other_tokens_list[:3]
+            close_revision = abs(float(other["caption_time"]) - float(item["caption_time"])) <= 30.0
+            if clean and (clean in other_clean or (same_prefix and close_revision)):
+                is_partial_revision = True
+                break
+        if not is_partial_revision:
+            pruned.append(item)
+    return pruned
+
+
+def recover_missing_caption_segments(
+    segments: list[dict[str, Any]],
+    captions: list[dict[str, Any]],
+    audit: dict[str, Any],
+) -> list[dict[str, Any]]:
+    recovered = copy.deepcopy(segments or [])
+    existing_texts = [seg.get("text") or "" for seg in recovered]
+    added = []
+
+    for caption in caption_sequence(captions):
+        text = caption["caption_text"]
+        best_existing = max((text_similarity(text, existing) for existing in existing_texts), default=0.0)
+        if best_existing >= CAPTION_MISSING_TEXT_SCORE:
+            continue
+
+        ts = float(caption["caption_time"])
+        speaker = caption["participant_name"] or "Unknown"
+        segment = {
+            "start": ts,
+            "end": ts + CAPTION_DERIVED_DURATION_SECONDS,
+            "text": text,
+            "speaker": speaker,
+            "original_speaker": None,
+            "speaker_source": "google_meet_caption_missing_from_vexa_asr",
+            "speaker_confidence": 0.8,
+            "completed": True,
+            "caption_derived": True,
+        }
+        recovered.append(segment)
+        existing_texts.append(text)
+        added.append({
+            "start": segment["start"],
+            "speaker": speaker,
+            "caption_text": text,
+            "best_existing_text_score": round(best_existing, 4),
+        })
+
+    recovered.sort(key=lambda seg: float(seg.get("start") or 0.0))
+    audit["caption_missing_segments_added"] = len(added)
+    audit["caption_missing_segments"] = added
+    return recovered
+
+
+def normalize_segments_with_captions(
+    segments: list[dict[str, Any]],
+    caption_events: list[dict[str, Any]] | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Assign speakers from captions while preserving ASR/Whisper text.
+
+    Captions are speaker evidence. Segment text is ASR evidence and must not be
+    replaced by captions. Caption text backfill is available only by explicit
+    opt-in via VEXA_CAPTION_TEXT_BACKFILL=1.
+    """
+    captions = []
+    for raw in caption_events or []:
+        if not isinstance(raw, dict):
+            continue
+        speaker = normalize_speaker_name(raw.get("participant_name") or raw.get("speaker") or "")
+        caption_text = (raw.get("caption_text") or raw.get("text") or "").strip()
+        if not speaker or not caption_text:
+            continue
+        c = dict(raw)
+        c["participant_name"] = speaker
+        c["caption_text"] = caption_text
+        captions.append(c)
+    return speaker_norm.normalize_whisper_text_with_caption_speakers(
+        segments,
+        captions,
+        source="vexa_bot",
+        allow_caption_text_backfill=os.environ.get("VEXA_CAPTION_TEXT_BACKFILL") == "1",
+    )
+
+
+def fmt_segment_time(seconds: float | int | None) -> str:
+    if seconds is None:
+        return "??:??"
+    try:
+        total = max(0, int(float(seconds)))
+    except (TypeError, ValueError):
+        return "??:??"
+    h = total // 3600
+    m = (total % 3600) // 60
+    s = total % 60
+    return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def transcript_text_from_segments(segments: list[dict[str, Any]]) -> str:
+    lines = []
+    for seg in segments or []:
+        speaker = seg.get("speaker") or "Speaker"
+        start = fmt_segment_time(seg.get("start"))
+        text = (seg.get("text") or "").strip()
+        if text:
+            lines.append(f"[{start}] {speaker}: {text}")
+    return "\n".join(lines)
+
+
+def extract_caption_events(transcript_json: dict[str, Any]) -> list[dict[str, Any]]:
+    data = transcript_json.get("data") if isinstance(transcript_json.get("data"), dict) else {}
+    events = data.get("caption_events") or transcript_json.get("caption_events") or []
+    return events if isinstance(events, list) else []
+
+
+def speaker_normalization_markdown(audit: dict[str, Any] | None) -> str:
+    if not audit:
+        return "- Speaker normalization: not run"
+    return "\n".join([
+        "- Speaker normalization: deterministic Google Meet caption alignment",
+        f"- Caption events: {audit.get('caption_events', 0)}",
+        f"- Segments checked: {audit.get('segments', 0)}",
+        f"- Speaker labels changed: {audit.get('changed_segments', 0)}",
+        f"- Caption/Vexa agreed: {audit.get('agreed_segments', 0)}",
+        f"- Ambiguous left unchanged: {audit.get('ambiguous_segments', 0)}",
+        f"- Short/weak left unchanged: {audit.get('short_or_weak_segments', 0)}",
+        f"- Low-coverage left unchanged: {audit.get('low_coverage_segments', 0)}",
+        f"- Low-confidence left unchanged: {audit.get('low_confidence_segments', 0)}",
+        f"- No caption match: {audit.get('no_caption_match_segments', 0)}",
+        f"- Caption-only lines added: {audit.get('caption_missing_segments_added', 0)}",
+    ])
+
+
+def run_vexa_transcript(meet_code: str) -> dict[str, Any]:
+    # Fetch JSON so post-meeting normalization can use both transcript segments
+    # and meeting.data.caption_events. Fall back to the older text parser if the
+    # JSON response is unavailable for any reason.
+    cmd = [str(VEXA_MEET), "transcript", meet_code, "--json"]
+    p = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    if p.returncode == 0:
+        try:
+            data = json.loads(p.stdout or "{}")
+            raw_segments = data.get("segments") or []
+            segments = raw_segments if isinstance(raw_segments, list) else []
+            caption_events = extract_caption_events(data)
+            text = transcript_text_from_segments(segments)
+            return {
+                "ok": True,
+                "returncode": p.returncode,
+                "stdout": p.stdout,
+                "stderr": p.stderr,
+                "status": data.get("status") or "unknown",
+                "segments": len(segments),
+                "text": text,
+                "transcript_json": data,
+                "asr_segments": segments,
+                "caption_events": caption_events,
+            }
+        except Exception as e:
+            parsed = parse_transcript(p.stdout or "")
+            parsed.setdefault("text", "")
+            return {
+                "ok": True,
+                "returncode": p.returncode,
+                "stdout": p.stdout,
+                "stderr": p.stderr,
+                "json_parse_error": f"{type(e).__name__}: {e}",
+                **parsed,
+            }
+
+    parsed = parse_transcript(p.stdout or "")
+    return {
+        "ok": False,
+        "returncode": p.returncode,
+        "stdout": p.stdout,
+        "stderr": p.stderr,
+        **parsed,
+    }
+
+
+def build_raw_transcript_doc(
+    event: dict[str, Any],
+    transcript_text: str,
+    transcript_result: dict[str, Any],
+    caption_dedupe: dict[str, Any] | None = None,
+) -> str:
+    return f"""# Transcript: {event.get('title') or event.get('meet_code')}
+
+- Meet code: {event.get('meet_code')}
+- Meet URL: {event.get('meet_url') or ''}
+- Calendar start: {event.get('start') or ''}
+- Calendar end: {event.get('end') or ''}
+- Transcript status: {transcript_result.get('status')}
+- Segments: {transcript_result.get('segments')}
+- Generated at: {now_iso()}
+
+## Caption Dedupe
+
+- Raw caption events: {(caption_dedupe or {}).get('raw_caption_events', 0)}
+- Deduped caption events: {(caption_dedupe or {}).get('deduped_caption_events', 0)}
+- Dropped/collapsed caption events: {(caption_dedupe or {}).get('dropped_or_collapsed_events', 0)}
+
+## ASR Transcript
+
+{transcript_text}
+"""
+
+
+def build_codex_prompt(
+    event: dict[str, Any],
+    raw_path: Path,
+    transcript_text: str,
+    deduped_captions_text: str = "",
+) -> str:
+    caption_block = deduped_captions_text.strip() or "(No caption turns available.)"
+    return f"""You are a meeting-note assistant. Write a polished Markdown meeting note from the transcript evidence below.
+
+Requirements:
+- Output ONLY Markdown. No preamble, no code fences, no commentary about being an AI.
+- Use only information supported by the transcript evidence and metadata.
+- Do not mention Whisper, captions, Google Meet, transcription, normalization, reconstruction, ordering logic, source reliability, or the process used to create the final transcript.
+- The output should read like ordinary meeting notes, not a technical audit.
+- If an action-item owner is unclear, use "Unassigned".
+- If a due date is unclear, use "unknown".
+- Include a short evidence quote for every action item.
+- Keep action items concrete and imperative.
+- Do not invent names, decisions, attendees, due dates, or facts not present in the transcript.
+- Infer the final transcript by using caption turns for speaker identity and turn order, and ASR transcript segments for the spoken words.
+- ASR can merge multiple people into one segment. When caption turns show multiple speakers inside one ASR segment, split the ASR words across those caption-derived turns.
+- Captions can mishear words. Do not use captions to choose wording when ASR has a corresponding phrase. Captions are for speaker identity, turn order, and turn boundaries.
+- If caption wording and ASR wording conflict for the same turn, use the ASR wording and assign it to the caption speaker.
+- In the Finalized Transcript, all spoken words must come from ASR wording except speaker names and harmless punctuation. Do not copy caption-only wording into the final transcript when corresponding ASR wording exists.
+- Assign action-item ownership to a named person only when the transcript text or repeated context supports that owner; otherwise use "Unassigned".
+- Include the finalized transcript at the end.
+- If there are no action items, keep the action item table header and write one sentence below it: "No action items were discussed."
+- IMPORTANT: Ensure the final transcript is complete and accurate, and all notes derived from the transcript are also grounded in the transcript and accurate as well.
+
+Metadata:
+- Title: {event.get('title') or event.get('meet_code')}
+- Meet code: {event.get('meet_code')}
+- Meet URL: {event.get('meet_url') or ''}
+- Calendar start: {event.get('start') or ''}
+- Calendar end: {event.get('end') or ''}
+- Raw transcript path: {raw_path}
+
+Use this exact structure:
+
+# {event.get('title') or event.get('meet_code')}
+
+## Executive Summary
+
+## Detailed Notes
+
+## Decisions
+
+## Action Items
+
+| Owner | Action Item | Due Date | Priority | Evidence |
+|---|---|---|---|---|
+
+## Open Questions
+
+## Risks / Blockers
+
+## Follow-up Draft
+
+## Finalized Transcript
+
+ASR transcript segments:
+{transcript_text}
+
+Deduped caption turns:
+{caption_block}
+"""
+
+
+def find_codex() -> str:
+    env_codex = os.environ.get("VEXA_NOTES_CODEX")
+    if env_codex:
+        return env_codex
+    if CODEX.exists():
+        return str(CODEX)
+    found = shutil.which("codex")
+    if found:
+        return found
+    raise RuntimeError("codex CLI not found")
+
+
+def run_codex_summary(
+    event: dict[str, Any],
+    raw_path: Path,
+    summary_path: Path,
+    transcript_text: str,
+    deduped_captions_text: str = "",
+) -> dict[str, Any]:
+    codex = find_codex()
+    prompt = build_codex_prompt(event, raw_path, transcript_text, deduped_captions_text)
+    # Important macOS/TCC detail: launchd's Python process may not be allowed
+    # to open files in ~/Documents even when the Codex CLI can write them.
+    # Therefore Codex writes the final note path directly, and this wrapper
+    # verifies only metadata. Do NOT read/rewrite a temp file from Python here.
+    tmp_summary = summary_path.with_suffix(summary_path.suffix + ".tmp")
+    try:
+        tmp_summary.unlink(missing_ok=True)
+    except Exception:
+        pass
+    cmd = [
+        codex,
+        "exec",
+        "--skip-git-repo-check",
+        "--sandbox", "read-only",
+        "--cd", str(NOTES_DIR),
+        "--output-last-message", str(summary_path),
+        "--color", "never",
+        "--ephemeral",
+        "-",
+    ]
+    model = os.environ.get("VEXA_NOTES_CODEX_MODEL")
+    if model:
+        cmd[2:2] = ["--model", model]
+    env = os.environ.copy()
+    env["PATH"] = env.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    p = subprocess.run(cmd, input=prompt, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=900, env=env)
+    if p.returncode != 0:
+        return {
+            "ok": False,
+            "cmd": [shlex.quote(x) for x in cmd],
+            "returncode": p.returncode,
+            "stdout_tail": (p.stdout or "")[-4000:],
+            "stderr_tail": (p.stderr or "")[-4000:],
+        }
+    try:
+        if not summary_path.exists():
+            return {"ok": False, "returncode": p.returncode, "error": "codex did not create note file"}
+        size = summary_path.stat().st_size
+        if size <= 0:
+            return {"ok": False, "returncode": p.returncode, "error": "codex produced empty note file"}
+        return {"ok": True, "returncode": p.returncode, "path": str(summary_path), "bytes": size}
+    except PermissionError as e:
+        # Codex returned success, and macOS TCC can block launchd Python from
+        # stat/open in Documents. Mark done to avoid regenerating forever.
+        return {"ok": True, "returncode": p.returncode, "path": str(summary_path), "verification": f"skipped: {type(e).__name__}"}
+
+
+def calendar_events() -> dict[str, dict[str, Any]]:
+    state = load_json(CALENDAR_STATE_PATH, {"events": {}})
+    return state.get("events", {}) if isinstance(state, dict) else {}
+
+
+def event_candidates(meet_code: str | None = None) -> list[tuple[str, dict[str, Any]]]:
+    out = []
+    for key, ev in calendar_events().items():
+        code = ev.get("meet_code")
+        if not code:
+            continue
+        if meet_code and code != meet_code and ev.get("meet_url") != meet_code:
+            continue
+        # Calendar watcher marks real launches as joined. Allow explicit meet-code
+        # runs to process any known event regardless of launch status.
+        if meet_code or ev.get("status") == "joined":
+            out.append((key, ev))
+    out.sort(key=lambda kv: kv[1].get("start") or "")
+    return out
+
+
+def acquire_lock(blocking: bool = False):
+    ensure_dirs()
+    f = LOCK_PATH.open("w")
+    flags = fcntl.LOCK_EX
+    if not blocking:
+        flags |= fcntl.LOCK_NB
+    try:
+        fcntl.flock(f, flags)
+        f.write(str(os.getpid()))
+        f.flush()
+        return f
+    except BlockingIOError:
+        f.close()
+        return None
+
+
+def process_event(key: str, ev: dict[str, Any], state: dict[str, Any], force: bool = False) -> dict[str, Any]:
+    meet_code = ev.get("meet_code")
+    rec = state.setdefault("meetings", {}).setdefault(meet_code, {})
+    meeting_dir = meeting_dir_for_event(ev)
+    raw_path, summary_path = transcript_paths(ev)
+    draft_path = email_draft_path(ev)
+
+    if rec.get("status") == "notes_done" and not force:
+        if summary_path.exists() or migrate_completed_outputs(ev, rec, raw_path, summary_path):
+            email_result = ensure_email_draft(ev, summary_path, overwrite=False)
+            if email_result.get("ok"):
+                rec["email_draft_path"] = email_result.get("path")
+                rec["email_draft_status"] = email_result.get("status")
+                rec["email_draft_recipients"] = email_result.get("recipients", [])
+                rec["email_draft_updated_at"] = now_iso()
+            else:
+                rec["email_draft_error"] = email_result
+            return {
+                "meet_code": meet_code,
+                "title": ev.get("title"),
+                "status": "already_done",
+                "note_path": str(summary_path),
+                "email_draft_path": str(draft_path),
+                "email_draft_status": email_result.get("status") if email_result.get("ok") else "failed",
+            }
+
+    transcript = run_vexa_transcript(meet_code)
+    rec.update({
+        "title": ev.get("title"),
+        "meet_code": meet_code,
+        "meet_url": ev.get("meet_url"),
+        "last_checked_at": now_iso(),
+        "transcript_status": transcript.get("status"),
+        "segments": transcript.get("segments"),
+        "meeting_dir": str(meeting_dir),
+        "raw_path": str(raw_path),
+        "note_path": str(summary_path),
+        "email_draft_path": str(draft_path),
+    })
+
+    if not transcript.get("ok"):
+        rec["status"] = "transcript_fetch_failed"
+        rec["error"] = transcript.get("stderr") or transcript.get("stdout")
+        return {"meet_code": meet_code, "title": ev.get("title"), "status": rec["status"], "error": rec.get("error")}
+
+    if transcript.get("status") != "completed":
+        rec["status"] = "pending_completion"
+        return {"meet_code": meet_code, "title": ev.get("title"), "status": rec["status"], "transcript_status": transcript.get("status")}
+
+    if int(transcript.get("segments") or 0) <= 0 or not transcript.get("text"):
+        rec["status"] = "pending_transcript"
+        return {"meet_code": meet_code, "title": ev.get("title"), "status": rec["status"], "segments": transcript.get("segments")}
+
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    write_source_manifest(meeting_dir / "source.json", {
+        "source": "vexa_bot",
+        "title": ev.get("title"),
+        "meet_code": meet_code,
+        "meet_url": ev.get("meet_url"),
+        "calendar_start": ev.get("start"),
+        "calendar_end": ev.get("end"),
+        "calendar_event_key": key,
+        "generated_at": now_iso(),
+        "raw_transcript_path": str(raw_path),
+        "summary_path": str(summary_path),
+    })
+    if isinstance(transcript.get("transcript_json"), dict):
+        (meeting_dir / "vexa-transcript.json").write_text(
+            json.dumps(transcript["transcript_json"], indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        )
+    caption_events = transcript.get("caption_events") if isinstance(transcript.get("caption_events"), list) else []
+    deduped_captions, caption_dedupe = speaker_norm.dedupe_caption_events(caption_events)
+    deduped_captions_text = speaker_norm.caption_turns_markdown(deduped_captions)
+    captions_json_path = meeting_dir / "captions.deduped.json"
+    captions_md_path = meeting_dir / "captions.deduped.md"
+    caption_audit_path = meeting_dir / "caption-dedupe.json"
+    captions_json_path.write_text(json.dumps(deduped_captions, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+    captions_md_path.write_text((deduped_captions_text or "(No caption turns available.)") + "\n")
+    caption_audit_path.write_text(json.dumps(caption_dedupe, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+    raw_path.write_text(build_raw_transcript_doc(ev, transcript["text"], transcript, caption_dedupe))
+    rec["caption_dedupe_path"] = str(caption_audit_path)
+    rec["deduped_captions_path"] = str(captions_md_path)
+    rec["caption_dedupe"] = {
+        "raw_caption_events": caption_dedupe.get("raw_caption_events"),
+        "deduped_caption_events": caption_dedupe.get("deduped_caption_events"),
+        "dropped_or_collapsed_events": caption_dedupe.get("dropped_or_collapsed_events"),
+    }
+    rec["status"] = "generating_notes"
+    rec["raw_written_at"] = now_iso()
+    save_json(STATE_PATH, state)
+
+    try:
+        codex_result = run_codex_summary(ev, raw_path, summary_path, transcript["text"], deduped_captions_text)
+    except Exception as e:
+        codex_result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    rec["codex_result"] = codex_result
+    if codex_result.get("ok"):
+        email_result = ensure_email_draft(ev, summary_path, overwrite=True)
+        if email_result.get("ok"):
+            rec["email_draft_path"] = email_result.get("path")
+            rec["email_draft_status"] = email_result.get("status")
+            rec["email_draft_recipients"] = email_result.get("recipients", [])
+            rec["email_draft_updated_at"] = now_iso()
+        else:
+            rec["email_draft_status"] = "failed"
+            rec["email_draft_error"] = email_result
+        rec["status"] = "notes_done"
+        rec["notes_done_at"] = now_iso()
+        return {
+            "meet_code": meet_code,
+            "title": ev.get("title"),
+            "status": "notes_done",
+            "raw_path": str(raw_path),
+            "note_path": str(summary_path),
+            "email_draft_path": str(draft_path),
+            "email_draft_status": email_result.get("status") if email_result.get("ok") else "failed",
+        }
+    rec["status"] = "notes_failed"
+    rec["failed_at"] = now_iso()
+    return {"meet_code": meet_code, "title": ev.get("title"), "status": "notes_failed", "error": codex_result}
+
+
+def cmd_once(args: argparse.Namespace) -> int:
+    lock = acquire_lock(blocking=False)
+    if lock is None:
+        print(json.dumps({"ok": False, "status": "locked", "message": "another vexa-notes-watch is running"}, indent=2))
+        return 0
+    state = load_json(STATE_PATH, {"meetings": {}, "runs": []})
+    candidates = event_candidates(args.meet_code)
+    results = []
+    if args.dry_run:
+        done = state.get("meetings", {})
+        for key, ev in candidates:
+            code = ev.get("meet_code")
+            rec = done.get(code, {}) if isinstance(done, dict) else {}
+            results.append({
+                "meet_code": code,
+                "title": ev.get("title"),
+                "calendar_status": ev.get("status"),
+                "notes_status": rec.get("status", "not_seen"),
+                "would_check_transcript": True,
+            })
+    else:
+        for key, ev in candidates:
+            result = process_event(key, ev, state, force=args.force)
+            results.append(result)
+            save_json(STATE_PATH, state)
+    run = {"ran_at": now_iso(), "dry_run": bool(args.dry_run), "candidates": len(candidates), "results": results}
+    state.setdefault("runs", []).append(run)
+    state["runs"] = state["runs"][-50:]
+    save_json(STATE_PATH, state)
+    append_log(run)
+    print(json.dumps(run, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    state = load_json(STATE_PATH, {"meetings": {}, "runs": []})
+    meetings = state.get("meetings", {}) if isinstance(state, dict) else {}
+    counts: dict[str, int] = {}
+    for rec in meetings.values():
+        counts[rec.get("status", "unknown")] = counts.get(rec.get("status", "unknown"), 0) + 1
+    summary = {
+        "meetings_dir": str(MEETINGS_DIR),
+        "documents_meetings_dir": str(DOCUMENTS_MEETINGS_DIR),
+        "raw_transcript_dir": str(OUTPUT_DIR),
+        "notes_dir": str(NOTES_DIR),
+        "state_path": str(STATE_PATH),
+        "log_path": str(LOG_PATH),
+        "calendar_state_path": str(CALENDAR_STATE_PATH),
+        "meeting_status_counts": counts,
+        "last_run": (state.get("runs") or [])[-1] if state.get("runs") else None,
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_reset(args: argparse.Namespace) -> int:
+    state = load_json(STATE_PATH, {"meetings": {}, "runs": []})
+    if args.all:
+        state = {"meetings": {}, "runs": []}
+    else:
+        meetings = state.setdefault("meetings", {})
+        for code in args.meet_code:
+            meetings.pop(code, None)
+    save_json(STATE_PATH, state)
+    print(json.dumps({"ok": True, "state_path": str(STATE_PATH), "reset_all": bool(args.all), "meet_codes": args.meet_code}, indent=2))
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    ensure_dirs()
+    parser = argparse.ArgumentParser(description="Generate post-meeting notes for local Vexa transcripts using codex exec.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_once = sub.add_parser("once", help="Poll completed launched meetings and generate notes")
+    p_once.add_argument("--dry-run", action="store_true")
+    p_once.add_argument("--force", action="store_true", help="Regenerate even if notes are already done")
+    p_once.add_argument("--meet-code", help="Process a specific Meet code from watcher state")
+    p_once.set_defaults(func=cmd_once)
+
+    p_status = sub.add_parser("status", help="Show notes watcher state")
+    p_status.set_defaults(func=cmd_status)
+
+    p_reset = sub.add_parser("reset", help="Reset notes watcher state")
+    p_reset.add_argument("meet_code", nargs="*")
+    p_reset.add_argument("--all", action="store_true")
+    p_reset.set_defaults(func=cmd_reset)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

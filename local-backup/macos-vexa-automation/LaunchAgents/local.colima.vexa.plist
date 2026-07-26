@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.colima.vexa</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/am.will/.local/bin/start-colima-vexa.sh</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/am.will</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/Users/am.will/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>300</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/am.will/Library/Logs/colima-vexa-start.launchd.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/am.will/Library/Logs/colima-vexa-start.launchd.err.log</string>
+</dict>
+</plist>
